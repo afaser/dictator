@@ -24,7 +24,7 @@ gh release list
 git log --oneline -5
 ```
 
-Признак «нужен релиз»: фикс есть в `master`, но `release.json` и store path
+Признак «нужен релиз»: фикс есть в `trunk`, но `release.json` и store path
 установленного бинаря называют старую версию. Локальная сборка исходников
 (`nix build github:afaser/dictator#source`) проверяет код, но в PATH не
 попадает и `release.json` не меняет.
@@ -50,7 +50,7 @@ git log --oneline -5
 ```sh
 gh auth status
 git -c credential.helper='!gh auth git-credential' \
-  push https://github.com/afaser/dictator.git master
+  push https://github.com/afaser/dictator.git trunk
 ```
 
 Push по URL не обновляет tracking-ref; чтобы `git status` не показывал
@@ -58,13 +58,13 @@ Push по URL не обновляет tracking-ref; чтобы `git status` не
 
 ```sh
 git -c credential.helper='!gh auth git-credential' \
-  fetch https://github.com/afaser/dictator.git master:refs/remotes/origin/master
+  fetch https://github.com/afaser/dictator.git trunk:refs/remotes/origin/trunk
 ```
 
 ## 4. Запуск Release
 
 ```sh
-gh workflow run release.yml --ref master -f version=X.Y.Z
+gh workflow run release.yml --ref trunk -f version=X.Y.Z
 gh run list --workflow=release.yml --limit 3     # взять id запуска
 gh run watch <id> --exit-status --interval 15    # 4–5 минут
 ```
@@ -79,7 +79,7 @@ immutable релиз `vX.Y.Z` с ассетом `dictator-x86_64-linux.tar.gz` �
 ```sh
 gh release view vX.Y.Z --json tagName,isDraft,assets
 git -c credential.helper='!gh auth git-credential' \
-  fetch https://github.com/afaser/dictator.git master
+  fetch https://github.com/afaser/dictator.git trunk
 git merge --ff-only FETCH_HEAD
 git show HEAD:release.json        # version/url/hash = vX.Y.Z
 ```
@@ -106,7 +106,7 @@ dictator --version
 
 ## Ограничения
 
-- Релиз выполняется только из `master`.
+- Релиз выполняется только из `trunk`.
 - Коммит пина может не пройти при branch protection или без `contents:
   write`; тогда workflow падает на push, а тег нужно разбирать по его логу.
 - Если после релиза нашлась ошибка в артефакте — bump версии и новый релиз,
