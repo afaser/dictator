@@ -1,0 +1,676 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dictator · Interactive reference</title>
+<style>
+:root {
+  color-scheme: dark;
+  --canvas: #1e1e2e; --surface: #181825; --well: #313244; --edge: #45475a;
+  --hover: #585b70; --text: #cdd6f4; --muted: #a6adc8; --accent: #a6e3a1;
+  --ink: #11111b; --warning: #fab387; --danger: #f38ba8;
+  --ease: cubic-bezier(.2, .8, .2, 1);
+  font: 14px/1.45 system-ui, sans-serif; background: var(--canvas); color: var(--text);
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; }
+button, textarea { font: inherit; color: inherit; }
+button { cursor: pointer; border: 1px solid transparent; border-radius: 9px; background: var(--well); min-height: 34px; padding: 5px 10px; }
+button { transition: background-color 140ms, color 140ms, transform 140ms var(--ease); }
+button:not(:disabled):active { transform: scale(.94); }
+button:disabled { opacity: .5; cursor: default; }
+button:not(:disabled):hover { background: var(--hover); }
+button.primary, .icon-btn.stop { background: var(--accent); color: var(--ink); }
+button.primary { font-weight: 650; }
+button.primary:not(:disabled):hover, .icon-btn.stop:not(:disabled):hover { background: color-mix(in srgb, var(--accent) 85%, white); }
+button.flat { background: transparent; color: var(--muted); }
+button.danger { color: var(--danger); }
+button:focus-visible, textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; clip-path: inset(50%); overflow: hidden; white-space: nowrap; }
+.stage { min-height: 100dvh; display: grid; place-items: center; padding: 24px 12px; }
+.stage:has(> .history:not([hidden])) > .history-handle { display: none; }
+.stage:has(> .panel:not([hidden]) + .history:not([hidden])) {
+  grid-template-columns: minmax(0, 364px) minmax(0, 484px);
+  justify-content: end;
+  align-content: center;
+  gap: 16px;
+}
+.history-handle { position: fixed; top: 12px; right: 0; z-index: 1; min-height: 30px; padding: 3px 8px; border-radius: 7px 0 0 7px; border: 1px solid var(--edge); border-right: 0; background: var(--surface); color: var(--muted); font-size: 12px; }
+.history-handle:focus-visible { outline-offset: -2px; }
+.history-handle kbd { margin-left: 4px; font-size: 11px; }
+.preview-focus { position: fixed; top: 52px; left: 12px; right: 12px; margin: 0; color: var(--muted); font-size: 12px; text-align: center; pointer-events: none; }
+.window { background: var(--surface); border: 1px solid var(--edge); min-width: 0; border-radius: 18px; box-shadow: 0 18px 48px #0005, 0 2px 8px #0004; }
+.window:focus { outline: none; }
+.panel { position: relative; width: min(100%, 364px); padding: 15px; }
+.panel[data-phase="recording"], .panel[data-phase="processing"] {
+  width: min(100%, 248px); display: grid; grid-template-columns: minmax(0,1fr) auto;
+  align-items: center; gap: 8px; padding: 7px; border-radius: 999px;
+}
+.panel[data-phase="recording"] .panel-body, .panel[data-phase="processing"] .panel-body {
+  min-height: 38px; display: flex; align-items: center; gap: 8px; padding-left: 6px;
+}
+.panel[data-phase="recording"] .panel-actions, .panel[data-phase="processing"] .panel-actions { gap: 4px; padding: 0; flex-wrap: nowrap; }
+.panel.swap > .phase-content { animation: phase-in 210ms var(--ease) both; }
+@keyframes phase-in { from { opacity: 0; translate: 0 3px; } }
+.signal { display: block; flex: 1; min-width: 0; max-width: 94px; height: 29px; color: var(--accent); }
+.timer { color: var(--muted); font-size: 12px; font-weight: 570; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.live-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); flex: none; }
+.spinner { width: 15px; height: 15px; flex: none; border: 1.5px solid var(--edge); border-top-color: var(--accent); border-right-color: var(--accent); border-radius: 50%; animation: spin .78s linear infinite; }
+@keyframes spin { to { transform: rotate(1turn); } }
+.processing-label { font-size: 13px; font-weight: 560; margin: 0; }
+.icon-btn { width: 32px; height: 32px; min-height: 32px; padding: 0; border-radius: 50%; display: grid; place-items: center; }
+.icon-btn svg { width: 15px; height: 15px; display: block; }
+.icon-btn.stop { width: 36px; height: 36px; }
+.status h3, .detail h3 { font-size: 15px; font-weight: 650; letter-spacing: -.02em; margin: 0; }
+.target { font-size: 12px; color: var(--muted); margin: 2px 0 12px; overflow-wrap: anywhere; }
+.target strong { color: var(--text); font-weight: 560; }
+.transcript { margin: 0; padding: 9px 10px; border: 1px solid var(--edge); border-radius: 9px; background: var(--well); }
+pre { font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
+.scroll { overflow: auto; scrollbar-width: thin; scrollbar-color: var(--hover) transparent; overscroll-behavior: contain; }
+@supports selector(::-webkit-scrollbar) {
+  .detail .scroll { scrollbar-width: auto; scrollbar-color: auto; }
+  .detail .scroll::-webkit-scrollbar { width: 10px; height: 10px; }
+  .detail .scroll::-webkit-scrollbar-track { background: transparent; }
+  .detail .scroll::-webkit-scrollbar-thumb { background: var(--hover); border: 2px solid transparent; background-clip: padding-box; border-radius: 999px; }
+  .detail .scroll::-webkit-scrollbar-thumb:hover { background-color: var(--muted); }
+  .detail .scroll::-webkit-scrollbar-button { display: none; }
+}
+.transcript.scroll { min-height: 84px; max-height: min(200px, 36dvh); }
+textarea.transcript { display: block; width: 100%; field-sizing: content; resize: none; }
+textarea.transcript[data-editable]:hover { border-color: var(--muted); }
+.panel[data-phase="review"] .status { display: flex; align-items: center; min-height: 32px; padding-right: 74px; }
+.panel[data-phase="review"] .panel-actions { position: absolute; top: 15px; right: 15px; padding: 0; flex-wrap: nowrap; }
+.notice { margin: 9px 0; color: var(--warning); font-size: 13px; }
+.actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 5px; padding-top: 10px; }
+.panel-actions:empty { display: none; }
+.actions kbd { font: inherit; font-size: 11px; opacity: .7; white-space: nowrap; margin-left: 5px; }
+.history { justify-self: end; width: min(100%, 484px); padding: 13px; animation: slide-in 200ms var(--ease) both; }
+@keyframes slide-in { from { opacity: 0; transform: translateX(10px); } }
+.history-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 0 7px 4px; }
+.history-head h2 { margin: 0; font-size: 14px; font-weight: 640; }
+.history .actions button { min-height: 30px; padding: 3px 6px; }
+.history .actions button:hover { background: var(--well); }
+.history-body { display: grid; grid-template-columns: minmax(0, 38%) minmax(0,1fr); grid-template-rows: minmax(0, 1fr); gap: 8px; height: clamp(164px, calc(100dvh - 122px), 260px); }
+.history-list { display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr) 14px; min-height: 0; }
+.entries { position: relative; padding: 2px; scrollbar-width: none; }
+.entries::-webkit-scrollbar { display: none; }
+.history-scrollbar { margin: 0; width: 14px; height: 100%; writing-mode: vertical-lr; direction: ltr; appearance: none; background: transparent; cursor: ns-resize; }
+.history-scrollbar::-webkit-slider-runnable-track { width: 6px; height: 100%; }
+.history-scrollbar::-webkit-slider-thumb { appearance: none; width: 6px; height: var(--thumb-size); border-radius: 999px; background: var(--hover); }
+.history-scrollbar::-moz-range-track { width: 6px; }
+.history-scrollbar::-moz-range-thumb { width: 6px; height: var(--thumb-size); border: 0; border-radius: 999px; background: var(--hover); }
+.history-scrollbar:hover::-webkit-slider-thumb, .history-scrollbar:focus-visible::-webkit-slider-thumb { background: var(--muted); }
+.history-scrollbar:hover::-moz-range-thumb, .history-scrollbar:focus-visible::-moz-range-thumb { background: var(--muted); }
+.entry { display: block; width: 100%; text-align: left; margin-bottom: 3px; padding: 6px; background: transparent; }
+.entry:focus-visible { outline-offset: -2px; }
+.entry[aria-current="true"] { background: var(--well); border-color: var(--edge); border-left-color: var(--accent); }
+.entry span, .entry time { display: block; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
+.entry time, .detail time { color: var(--muted); font-size: 11px; }
+.detail { display: flex; flex-direction: column; min-width: 0; min-height: 0; padding-left: 8px; }
+.detail pre { margin: 9px 0 0; flex: 1; }
+.feedback { margin: 8px 0 0; color: var(--muted); font-size: 12px; }
+.feedback:empty { display: none; }
+@media (max-width: 620px) {
+  .stage:has(> .panel:not([hidden]) + .history:not([hidden])) { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 420px) {
+  .history-body { grid-template-columns: 1fr; grid-template-rows: minmax(0, 2fr) minmax(0, 3fr); }
+  .detail { padding: 8px 0 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::after { animation: none !important; transition: none !important; }
+}
+</style>
+</head>
+<body>
+<main class="stage">
+  <p id="preview-focus" class="preview-focus" hidden>Click the preview to enable keyboard shortcuts</p>
+  <button id="open-history" class="history-handle" type="button" aria-controls="history" aria-keyshortcuts="Shift+L" title="Open history (Shift+L)">History <kbd aria-hidden="true">⇧L</kbd></button>
+  <section id="panel" class="window panel" aria-label="Dictation" tabindex="-1" hidden>
+    <div id="panel-body" class="panel-body phase-content"></div>
+    <div id="panel-actions" class="actions panel-actions phase-content"></div>
+    <p id="panel-feedback" class="feedback" role="status" hidden></p>
+  </section>
+  <section id="history" class="window history" aria-labelledby="history-title" tabindex="-1" hidden>
+    <header class="history-head">
+      <h2 id="history-title">Dictation history</h2>
+      <button id="close-history" class="icon-btn flat" aria-label="Close history" aria-keyshortcuts="Q Escape Shift+H" title="Close history (Q / Esc / Shift+H)">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 4 8 8m0-8-8 8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+      </button>
+    </header>
+    <div class="history-body">
+      <div class="history-list">
+        <nav class="entries scroll" id="entries" aria-label="Recent transcripts"></nav>
+        <input id="history-scrollbar" class="history-scrollbar" type="range" min="0" value="0" aria-label="Scroll transcripts" aria-controls="entries" aria-orientation="vertical" hidden>
+      </div>
+      <article class="detail" aria-labelledby="detail-title">
+        <h3 id="detail-title">Transcript</h3><time id="detail-date"></time><pre id="detail-text" class="scroll" tabindex="0" lang="ru"></pre>
+        <div id="history-actions" class="actions">
+          <button id="delete-entry" class="flat danger" aria-keyshortcuts="D" title="Delete (D)">Delete</button>
+          <button id="copy-entry" class="flat" aria-keyshortcuts="Y" title="Copy (Y)">Copy</button>
+        </div>
+      </article>
+    </div>
+    <p id="history-feedback" class="feedback" role="status"></p>
+  </section>
+</main>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const panel = $('panel');
+const historyWindow = $('history');
+const historyHandle = $('open-history');
+const body = $('panel-body');
+const actions = $('panel-actions');
+const list = $('entries');
+const historyScrollbar = $('history-scrollbar');
+const preview = new URLSearchParams(location.search);
+const panelFeedback = $('panel-feedback');
+const historyFeedback = $('history-feedback');
+const destination = 'Foot — project shell';
+const sample = 'Собери список изменений для следующего выпуска.\nОтдельно отметь исправления, которые влияют на пользователей.';
+const storageKey = 'dictator.reference.history.v1';
+const date = new Intl.DateTimeFormat('en', { month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
+const seeds = [
+  { id: 'sample-notes', time: Date.UTC(2026, 10, 19, 10, 42), text: 'Заметки к встрече\n\nПроверить правки в документации и согласовать дату выпуска.' },
+  { id: 'sample-review', time: Date.UTC(2026, 10, 18, 15, 8), text: 'Разбор задачи\n\nНужно проверить поведение при закрытии исходного окна.' },
+  { id: 'sample-plan', time: Date.UTC(2026, 10, 17, 9, 16), text: 'План на день\n\nОбновить зависимости.\nОтветить на комментарии к ревью.' }
+];
+let entries = seeds;
+let storage;
+try { storage = window.localStorage; } catch { /* Sandboxed preview has no storage. */ }
+if (storage) {
+  try { entries = JSON.parse(storage.getItem(storageKey)) ?? seeds; } catch { /* Keep the sample entries if stored data cannot be read. */ }
+}
+let selected = 0;
+let session = null;
+let waveFrame;
+let responseTimer;
+let motion;
+const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
+const ease = 'cubic-bezier(.2,.8,.2,1)';
+
+function feedback(status, text) {
+  status.textContent = text;
+  status.hidden = !text;
+}
+function clearTimers() { cancelAnimationFrame(waveFrame); clearTimeout(responseTimer); }
+function closePanel() {
+  clearTimers();
+  session = null;
+  motion?.cancel();
+  if (!historyWindow.hidden && panel.contains(document.activeElement)) focusHistory();
+  if (reduceMotion.matches) { panel.hidden = true; return; }
+  panel.inert = true;
+  const exit = panel.animate([{ opacity: 1 }, { opacity: 0, transform: 'translateY(4px) scale(.96)' }], { duration: 140, easing: ease, fill: 'forwards' });
+  motion = exit;
+  exit.onfinish = () => { panel.hidden = true; exit.cancel(); };
+}
+function start() {
+  const scenario = preview.get('scenario');
+  session = { scenario, phase: scenario === 'mic' ? 'mic' : 'recording', started: performance.now(), attempts: 0, failSave: scenario === 'save', entry: null, draft: '' };
+  panel.hidden = false;
+  renderPanel(false);
+  if (!reduceMotion.matches) {
+    motion = panel.animate([{ opacity: 0, transform: 'translateY(7px) scale(.93)' }, { opacity: 1, transform: 'none' }], { duration: 240, easing: ease });
+  }
+}
+function button(label, fn, className = '', key) {
+  const control = document.createElement('button');
+  control.type = 'button';
+  control.textContent = label;
+  control.className = className;
+  if (key) {
+    control.setAttribute('aria-keyshortcuts', key === 'Esc' ? 'Escape' : key);
+    const hint = document.createElement('kbd');
+    hint.textContent = key;
+    hint.setAttribute('aria-hidden', 'true');
+    control.append(hint);
+  }
+  control.addEventListener('click', fn);
+  actions.append(control);
+  return control;
+}
+function iconButton(label, fn, className, key, path) {
+  const control = button(label, fn, `icon-btn ${className}`);
+  control.setAttribute('aria-label', label);
+  control.setAttribute('aria-keyshortcuts', key);
+  control.title = `${label} (${key.replace('Escape', 'Esc').replaceAll(' ', ' / ')})`;
+  control.innerHTML = `<svg viewBox="0 0 16 16" aria-hidden="true">${path}</svg>`;
+  return control;
+}
+const cancelKeys = 'Q H Escape';
+const cancelIcon = '<path d="m4 4 8 8m0-8-8 8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>';
+const stopIcon = '<rect x="3" y="3" width="10" height="10" rx="2" fill="currentColor"/>';
+const insertIcon = '<path d="m3 8 3 3 7-7" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>';
+function heading(title, showTarget = false) {
+  body.innerHTML = `<div class="status"><h3>${title}</h3></div>${showTarget ? `<p class="target">Original window: <strong>${destination}</strong></p>` : ''}`;
+}
+function message(text) {
+  const p = document.createElement('p');
+  p.className = 'notice';
+  p.textContent = text;
+  body.append(p);
+}
+function waveform() {
+  body.innerHTML = '<h3 class="sr-only">Recording</h3><span class="live-dot" aria-hidden="true"></span><svg class="signal" viewBox="0 0 92 30" role="img" aria-label="Scrolling sample waveform"><path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg><time class="timer">0:00</time>';
+  const signal = body.querySelector('.signal path');
+  const timer = body.querySelector('.timer');
+  const count = 26;
+  const samples = new Float32Array(count);
+  let cursor = 0;
+  let tick = 0;
+  let lastTime = session.started;
+  let seconds = 0;
+  function nextSample() {
+    const phrase = Math.max(0, Math.sin(++tick * .15) + .52 * Math.sin(tick * .39));
+    samples[cursor] = 1 + Math.min(12, phrase * (3 + 7 * Math.abs(Math.sin(tick * .9))));
+    cursor = (cursor + 1) % count;
+  }
+  for (let i = 0; i < count; i++) nextSample();
+  function draw(now) {
+    const elapsed = Math.floor((now - session.started) / 1000);
+    if (elapsed >= 300) { transcribe(); return; }
+    if (elapsed > seconds) {
+      seconds = elapsed;
+      timer.textContent = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+    }
+    const step = reduceMotion.matches ? 100 : 55;
+    const advance = Math.min(count, Math.max(0, Math.floor((now - lastTime) / step)));
+    if (advance) {
+      for (let i = 0; i < advance; i++) nextSample();
+      lastTime = now - (now - lastTime) % step;
+    }
+    if (advance || !signal.hasAttribute('d')) {
+      let path = '';
+      for (let i = 0; i < count; i++) {
+        const x = 1.5 + i * 3.7;
+        const h = samples[(cursor + i) % count];
+        path += `M${x.toFixed(1)},${(15 - h).toFixed(1)}V${(15 + h).toFixed(1)}`;
+      }
+      signal.setAttribute('d', path);
+    }
+    const shift = reduceMotion.matches ? 0 : Math.max(0, (now - lastTime) / step) * 3.7;
+    signal.setAttribute('transform', `translate(${-shift} 0)`);
+    waveFrame = requestAnimationFrame(draw);
+  }
+  draw(performance.now());
+}
+function renderReview(phase) {
+  heading(phase === 'missing' ? 'Original window unavailable' : 'Review transcript', true);
+  if (phase === 'missing') message('Saved to history. No paste shortcut sent.');
+  if (phase === 'save') message('Couldn’t save to history. Retry or copy the draft.');
+  if (phase === 'missing') {
+    const transcript = document.createElement('pre');
+    transcript.className = 'transcript scroll';
+    transcript.lang = 'ru';
+    transcript.textContent = session.draft;
+    body.append(transcript);
+    button('Copy', copyDraft, 'primary');
+    return;
+  }
+  let primary;
+  let copy;
+  if (phase === 'review') {
+    iconButton('Close', closePanel, 'flat', cancelKeys, cancelIcon);
+    primary = iconButton('Insert', insert, 'primary', 'P L Enter', insertIcon);
+  } else {
+    copy = button('Copy', copyDraft);
+    primary = button('Retry save', retrySave, 'primary');
+  }
+  const editor = document.createElement('textarea');
+  const editHint = 'Click the transcript or press E to edit';
+  editor.className = 'transcript scroll';
+  editor.lang = 'ru';
+  editor.spellcheck = false;
+  editor.dataset.editable = '';
+  editor.setAttribute('aria-label', 'Transcript');
+  editor.value = session.draft;
+  editor.readOnly = true;
+  editor.title = editHint;
+  body.append(editor);
+  function updateDraft() {
+    session.draft = editor.value;
+    primary.disabled = !session.draft.trim();
+    if (copy) copy.disabled = primary.disabled;
+  }
+  editor.addEventListener('input', updateDraft);
+  updateDraft();
+  openEditor = () => {
+    if (!editor.readOnly) return;
+    editor.readOnly = false;
+    editor.removeAttribute('title');
+    editor.focus({ preventScroll: true });
+    finishEditing = () => {
+      editor.readOnly = true;
+      editor.title = editHint;
+      finishEditing = undefined;
+      panel.focus({ preventScroll: true });
+    };
+  };
+  editor.addEventListener('click', openEditor);
+}
+function renderPanel(transition = true) {
+  const previous = transition && !reduceMotion.matches ? { width: panel.offsetWidth, height: panel.offsetHeight, radius: getComputedStyle(panel).borderRadius } : null;
+  motion?.cancel();
+  const active = document.activeElement;
+  const ownsFocus = panel.contains(active) || (historyWindow.hidden && active === document.body);
+  actions.replaceChildren();
+  feedback(panelFeedback, '');
+  openEditor = finishEditing = undefined;
+  const { phase } = session;
+  const extraKeys = phase === 'review' ? ' P L Enter E Y' : phase === 'save' ? ' E Y' : phase === 'missing' ? ' Y' : '';
+  panel.setAttribute('aria-keyshortcuts', `Shift+L ${cancelKeys}${extraKeys}`);
+  const changed = panel.dataset.phase !== phase;
+  panel.dataset.phase = phase;
+  panel.classList.remove('swap');
+  switch (phase) {
+    case 'recording':
+      waveform();
+      iconButton('Cancel', closePanel, 'flat', cancelKeys, cancelIcon);
+      iconButton('Stop', transcribe, 'stop', 'L Enter', stopIcon);
+      break;
+    case 'processing':
+      body.innerHTML = '<span class="spinner" aria-hidden="true"></span><h3 class="processing-label">Transcribing…</h3>';
+      iconButton('Cancel', closePanel, 'flat', cancelKeys, cancelIcon);
+      break;
+    case 'transient':
+      heading('Transcription failed');
+      message('The service didn’t respond. Retry with the same recording.');
+      button('Cancel', closePanel, 'flat', 'Esc');
+      button('Retry', transcribe, 'primary');
+      break;
+    case 'mic':
+    case 'empty':
+      heading(phase === 'mic' ? 'Microphone unavailable' : 'No text recognized');
+      message(phase === 'mic' ? 'Check your microphone and try again.' : 'Nothing was saved. Try another recording.');
+      button('Close', closePanel, 'flat', 'Esc');
+      break;
+    default:
+      renderReview(phase);
+  }
+  if (ownsFocus) panel.focus({ preventScroll: true });
+  if (changed && previous) {
+    const width = panel.offsetWidth;
+    const height = panel.offsetHeight;
+    if (previous.width !== width || previous.height !== height) {
+      motion = panel.animate([
+        { width: `${previous.width}px`, height: `${previous.height}px`, borderRadius: previous.radius, overflow: 'hidden' },
+        { width: `${width}px`, height: `${height}px`, borderRadius: getComputedStyle(panel).borderRadius, overflow: 'hidden' }
+      ], { duration: 245, easing: ease });
+    }
+    panel.classList.add('swap');
+  }
+}
+function transcribe() {
+  const current = session;
+  cancelAnimationFrame(waveFrame);
+  current.phase = 'processing';
+  current.attempts++;
+  renderPanel();
+  responseTimer = setTimeout(() => {
+    if (session !== current) return;
+    if (current.scenario === 'transient' && current.attempts === 1) current.phase = 'transient';
+    else if (current.scenario === 'empty') current.phase = 'empty';
+    else {
+      current.draft = sample;
+      current.phase = saveDraft() ? 'review' : 'save';
+    }
+    renderPanel();
+  }, 1350);
+}
+function persist(next) {
+  try { storage?.setItem(storageKey, JSON.stringify(next)); } catch { return false; }
+  if (!historyWindow.hidden) {
+    const current = entries[selected];
+    const index = current ? next.findIndex(entry => entry.id === current.id) : -1;
+    if (index >= 0) selected = index;
+    const restoreFocus = list.contains(document.activeElement);
+    entries = next;
+    renderHistory();
+    if (restoreFocus) focusHistory();
+  } else entries = next;
+  return true;
+}
+function saveDraft() {
+  if (session.failSave) { session.failSave = false; return false; }
+  if (session.entry) {
+    return persist(entries.map(entry => entry.id === session.entry.id ? { ...entry, text: session.draft } : entry));
+  }
+  const entry = { id: crypto.randomUUID(), time: Date.now(), text: session.draft };
+  if (!persist([entry, ...entries])) return false;
+  session.entry = entry;
+  return true;
+}
+function retrySave() {
+  if (!session.draft.trim()) return;
+  if (saveDraft()) { session.phase = 'review'; renderPanel(); }
+}
+function insert() {
+  if (session?.phase !== 'review' || !session.draft.trim()) return;
+  if (!saveDraft()) { session.phase = 'save'; renderPanel(); return; }
+  if (session.scenario === 'missing') { session.phase = 'missing'; renderPanel(); return; }
+  closePanel();
+}
+function copyDraft() {
+  const { draft } = session;
+  if (draft.trim()) copyText(draft, panelFeedback);
+}
+function copyFromSelection(text) {
+  const focused = document.activeElement;
+  const selection = document.createElement('textarea');
+  selection.value = text;
+  selection.readOnly = true;
+  selection.style.cssText = 'position:fixed;inset:0 auto auto 0;opacity:0;pointer-events:none';
+  document.body.append(selection);
+  selection.select();
+  try { return document.execCommand('copy'); }
+  finally { selection.remove(); focused?.focus(); }
+}
+async function copyText(text, status) {
+  let copied = false;
+  try {
+    if (document.featurePolicy?.allowsFeature('clipboard-write') === false) copied = copyFromSelection(text);
+    else { await navigator.clipboard.writeText(text); copied = true; }
+  } catch { copied = copyFromSelection(text); }
+  feedback(status, copied ? 'Copied to clipboard. No paste shortcut was sent.' :
+    'Couldn’t access the clipboard. Select the transcript and copy it manually.');
+}
+function syncHistoryScrollbar() {
+  const height = list.clientHeight;
+  const content = list.scrollHeight;
+  historyScrollbar.hidden = content <= height;
+  if (historyScrollbar.hidden) return;
+  historyScrollbar.max = content - height;
+  historyScrollbar.style.setProperty('--thumb-size', `${Math.max(20, height * height / content)}px`);
+  historyScrollbar.value = list.scrollTop;
+}
+new ResizeObserver(syncHistoryScrollbar).observe(list);
+list.addEventListener('scroll', () => { historyScrollbar.value = list.scrollTop; });
+historyScrollbar.addEventListener('input', () => { list.scrollTop = historyScrollbar.valueAsNumber; });
+function focusHistory() {
+  const row = list.children[selected];
+  (row ?? historyWindow).focus({ preventScroll: true });
+  if (!row) return;
+  const top = row.offsetTop - list.scrollTop;
+  list.scrollTop += Math.min(0, top) + Math.max(0, top + row.offsetHeight - list.clientHeight);
+}
+function selectHistory(index) {
+  if (index !== selected) {
+    list.children[selected]?.removeAttribute('aria-current');
+    selected = index;
+    updateHistoryDetail();
+  }
+  focusHistory();
+}
+function renderHistory() {
+  if (historyWindow.hidden) return;
+  selected = Math.max(0, Math.min(selected, entries.length - 1));
+  list.replaceChildren();
+  for (const [index, entry] of entries.entries()) {
+    const row = document.createElement('button');
+    row.className = 'entry';
+    const title = document.createElement('span');
+    title.lang = 'ru';
+    title.textContent = entry.text.split('\n', 1)[0];
+    const timestamp = document.createElement('time');
+    timestamp.dateTime = new Date(entry.time).toISOString();
+    timestamp.textContent = date.format(entry.time);
+    row.append(title, timestamp);
+    row.addEventListener('click', () => selectHistory(index));
+    list.append(row);
+  }
+  syncHistoryScrollbar();
+  updateHistoryDetail();
+}
+function updateHistoryDetail() {
+  const current = entries[selected];
+  list.children[selected]?.setAttribute('aria-current', 'true');
+  $('detail-title').textContent = current ? 'Transcript' : 'No transcripts';
+  $('detail-date').hidden = !current;
+  if (current) {
+    $('detail-date').dateTime = new Date(current.time).toISOString();
+    $('detail-date').textContent = date.format(current.time);
+  }
+  const text = $('detail-text');
+  text.textContent = current?.text ?? '';
+  text.scrollTop = 0;
+  $('history-actions').hidden = !current;
+}
+let returnFocus;
+function showHistory() {
+  if (historyWindow.hidden) {
+    returnFocus = document.activeElement;
+    historyWindow.hidden = false;
+    feedback(historyFeedback, '');
+    renderHistory();
+  }
+  focusHistory();
+}
+function closeHistory() {
+  historyWindow.hidden = true;
+  const next = returnFocus === historyHandle || !session ? historyHandle :
+    panel.contains(returnFocus) ? returnFocus : panel;
+  next.focus({ preventScroll: true });
+  returnFocus = null;
+}
+historyHandle.addEventListener('click', showHistory);
+$('close-history').addEventListener('click', closeHistory);
+const hint = $('preview-focus');
+const embedded = window !== window.top;
+function syncPreviewFocus() { hint.hidden = !embedded || document.hasFocus(); }
+if (embedded) {
+  window.addEventListener('focus', syncPreviewFocus);
+  window.addEventListener('blur', syncPreviewFocus);
+  document.addEventListener('focusin', syncPreviewFocus);
+  syncPreviewFocus();
+}
+document.querySelector('.stage').addEventListener('pointerdown', event => {
+  if (event.button !== 0 || event.target.closest('button, input, .scroll')) return;
+  event.preventDefault();
+  if (session && (panel.contains(event.target) || historyWindow.hidden)) panel.focus({ preventScroll: true });
+  else if (!historyWindow.hidden) focusHistory();
+  else historyHandle.focus({ preventScroll: true });
+  syncPreviewFocus();
+});
+let previousG = -Infinity;
+function plainKey(event) {
+  return !event.isComposing && !event.altKey && !event.ctrlKey && !event.metaKey;
+}
+historyWindow.addEventListener('focusout', event => {
+  if (!historyWindow.contains(event.relatedTarget)) previousG = -Infinity;
+});
+historyWindow.addEventListener('keydown', event => {
+  if (!plainKey(event)) return;
+  const { key, code, shiftKey, repeat } = event;
+  const first = code === 'KeyG' && !shiftKey;
+  if (!first) previousG = -Infinity;
+  if (key === 'Enter' && repeat) { event.preventDefault(); return; }
+  if (!shiftKey && code === 'KeyQ') {
+    event.preventDefault();
+    if (!repeat) closeHistory();
+    return;
+  }
+  if (!entries.length) return;
+  if (!shiftKey && (code === 'KeyY' || code === 'KeyD')) {
+    if (!repeat) (code === 'KeyY' ? copyEntry : deleteEntry)();
+  } else if (!shiftKey && (code === 'KeyJ' || code === 'KeyK')) {
+    selectHistory(Math.max(0, Math.min(entries.length - 1, selected + (code === 'KeyJ' ? 1 : -1))));
+  } else if (code === 'KeyG' && shiftKey) selectHistory(entries.length - 1);
+  else if (first && !repeat) {
+    if (event.timeStamp - previousG < 600) {
+      previousG = -Infinity;
+      selectHistory(0);
+    } else previousG = event.timeStamp;
+  } else return;
+  event.preventDefault();
+});
+function copyEntry() {
+  focusHistory();
+  copyText(entries[selected].text, historyFeedback);
+}
+function deleteEntry() {
+  const entry = entries[selected];
+  if (!persist(entries.filter(candidate => candidate !== entry))) {
+    feedback(historyFeedback, 'Couldn’t delete the transcript from local history.');
+    return;
+  }
+  if (session?.entry?.id === entry.id) session.entry = null;
+  focusHistory();
+  feedback(historyFeedback, 'Transcript deleted from local history.');
+}
+$('copy-entry').addEventListener('click', copyEntry);
+$('delete-entry').addEventListener('click', deleteEntry);
+function advance() {
+  switch (session.phase) {
+    case 'recording': case 'transient': transcribe(); break;
+    case 'review': insert(); break;
+    case 'save': retrySave(); break;
+    case 'missing': copyDraft(); break;
+  }
+}
+let lastEscape = -Infinity;
+let openEditor, finishEditing;
+document.addEventListener('keydown', event => {
+  const { key, code, repeat, shiftKey, target } = event;
+  const typing = target.matches('textarea:not([readonly])');
+  const dictates = session && (panel.contains(target) || historyWindow.hidden);
+  if (!plainKey(event)) {
+    if (key === 'Enter' && !event.isComposing && dictates && !typing) event.preventDefault();
+    return;
+  }
+  if (key === 'Escape' && (session || !historyWindow.hidden)) {
+    event.preventDefault();
+    if (repeat || event.timeStamp - lastEscape < 150) return;
+    lastEscape = event.timeStamp;
+    if (!dictates) closeHistory();
+    else if (finishEditing) finishEditing();
+    else closePanel();
+  } else if (!typing && shiftKey && code === 'KeyL') {
+    event.preventDefault();
+    if (!repeat) showHistory();
+  } else if (!typing && shiftKey && !historyWindow.hidden && code === 'KeyH') {
+    event.preventDefault();
+    if (!repeat) closeHistory();
+  } else if (dictates && !typing && !shiftKey) {
+    const phase = session.phase;
+    let action;
+    if (code === 'KeyQ') action = closePanel;
+    else if (code === 'KeyH') action = finishEditing ?? closePanel;
+    else if (code === 'KeyE') action = openEditor;
+    else if (code === 'KeyP' && phase === 'review') action = insert;
+    else if (code === 'KeyY' && (phase === 'review' || phase === 'missing' || phase === 'save')) action = copyDraft;
+    else if (key === 'Enter' && target.closest('#panel-actions button')) action = () => target.click();
+    else if (code === 'KeyL' || (key === 'Enter' && target !== historyHandle)) action = advance;
+    if (!action) return;
+    event.preventDefault();
+    if (!repeat) action();
+  }
+});
+if (preview.get('view') === 'history') showHistory();
+else start();
+</script>
+</body>
+</html>
