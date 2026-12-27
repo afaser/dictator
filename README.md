@@ -15,7 +15,7 @@ Add `result/bin` to `PATH` (or install the package with `nix profile install .`)
 ## Installation
 
 ```sh
-nix profile add github:afaser/dictator/v0.1.0
+nix profile add github:afaser/dictator/v0.2.0
 ```
 
 This installs the binary from the latest GitHub Release, not from the current
