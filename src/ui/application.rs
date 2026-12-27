@@ -5,11 +5,13 @@ use std::time::{Duration, Instant};
 use gtk4::prelude::*;
 use gtk4::{gdk, glib};
 
-use crate::app::{Controller, CopyOutcome, InsertOutcome, SessionView, StartOutcome, TickOutcome};
+use crate::app::{
+    Controller, CopyOutcome, InsertOutcome, Placement, PlacementWindow, SessionView, StartOutcome,
+    TickOutcome,
+};
 use crate::ui::history::HistoryWindow;
 use crate::ui::keys::{EscapeThrottle, KeyEvent, KeyTracker, PhysicalKey, physical_key};
 use crate::ui::panel::Panel;
-use crate::ui::placement::{Outcome as PlacementOutcome, PlacementState};
 use crate::ui::style;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -54,13 +56,16 @@ pub(crate) struct AppState {
     escape: EscapeThrottle,
     last_g: Option<Instant>,
     hold_guard: Option<gtk4::gio::ApplicationHoldGuard>,
-    placement: PlacementState,
-    placement_generation: u64,
+    placement: Rc<dyn Placement>,
     self_weak: Weak<RefCell<AppState>>,
 }
 
 impl AppState {
-    fn new(app: gtk4::Application, controller: Controller) -> Rc<RefCell<Self>> {
+    fn new(
+        app: gtk4::Application,
+        controller: Controller,
+        placement: Rc<dyn Placement>,
+    ) -> Rc<RefCell<Self>> {
         let state = Rc::new(RefCell::new(Self {
             app,
             controller,
@@ -70,8 +75,7 @@ impl AppState {
             escape: EscapeThrottle::new(),
             last_g: None,
             hold_guard: None,
-            placement: PlacementState::default(),
-            placement_generation: 0,
+            placement,
             self_weak: Weak::new(),
         }));
         let weak = Rc::downgrade(&state);
@@ -81,49 +85,27 @@ impl AppState {
 
     pub(crate) fn start_dictation(&mut self) {
         match self.controller.start_dictation() {
-            StartOutcome::PresentPanel => {
-                if self.panel.is_none() {
-                    self.create_panel();
-                }
-                if let Some(panel) = &self.panel {
-                    panel.window().set_visible(true);
-                    panel.window().present();
-                    panel.focus();
-                }
-            }
+            StartOutcome::PresentPanel => self.show_panel(),
             StartOutcome::Started => {
-                if self.panel.is_none() {
-                    self.create_panel();
-                }
-                if let Some(panel) = &self.panel {
-                    panel.window().set_visible(true);
-                    panel.window().present();
-                    panel.focus();
-                }
+                self.show_panel();
                 self.render_panel();
                 self.render_history();
             }
         }
-        self.schedule_placement();
     }
 
     pub(crate) fn open_history(&mut self) {
         self.controller.open_history();
         self.last_g = None;
-        if self.history.is_none() {
-            self.create_history();
-        }
-        if let Some(history) = &self.history {
-            history.window().present();
-            history.focus();
-        }
+        self.show_history();
         self.render_history();
-        self.schedule_placement();
     }
 
     pub(crate) fn close_history(&mut self) {
         self.last_g = None;
         if let Some(history) = self.history.take() {
+            self.placement
+                .window_visible(PlacementWindow::History, false);
             history.window().close();
         }
         if let Some(panel) = &self.panel {
@@ -132,20 +114,18 @@ impl AppState {
                 panel.focus();
             }
         }
-        self.schedule_placement();
     }
 
     pub(crate) fn close_panel(&mut self) {
         self.controller.cancel();
         if let Some(panel) = self.panel.take() {
-            self.placement.reset();
+            self.placement.window_visible(PlacementWindow::Panel, false);
             panel.window().close();
         }
         if let Some(history) = &self.history {
             history.window().present();
             history.focus();
         }
-        self.schedule_placement();
     }
 
     pub(crate) fn handle_panel_action(&mut self, action: PanelAction) {
@@ -207,7 +187,7 @@ impl AppState {
     pub(crate) fn handle_panel_close_request(&mut self) -> glib::Propagation {
         self.controller.cancel();
         if let Some(mut panel) = self.panel.take() {
-            self.placement.reset();
+            self.placement.window_visible(PlacementWindow::Panel, false);
             panel.stop_waveform();
             glib::idle_add_local_once(move || drop(panel));
         }
@@ -215,15 +195,15 @@ impl AppState {
             history.window().present();
             history.focus();
         }
-        self.schedule_placement();
         glib::Propagation::Proceed
     }
 
     pub(crate) fn handle_history_close_request(&mut self) -> glib::Propagation {
         if let Some(history) = self.history.take() {
+            self.placement
+                .window_visible(PlacementWindow::History, false);
             glib::idle_add_local_once(move || drop(history));
         }
-        self.schedule_placement();
         if let Some(panel) = &self.panel {
             if panel.window().is_visible() {
                 panel.window().present();
@@ -512,14 +492,44 @@ impl AppState {
         });
     }
 
+    fn show_panel(&mut self) {
+        if self.panel.is_none() {
+            self.create_panel();
+        }
+        let Some(panel) = &self.panel else {
+            return;
+        };
+        self.placement.window_visible(PlacementWindow::Panel, true);
+        panel.window().set_visible(true);
+        panel.window().present();
+        panel.focus();
+    }
+
+    fn show_history(&mut self) {
+        if self.history.is_none() {
+            self.create_history();
+        }
+        let Some(history) = &self.history else {
+            return;
+        };
+        self.placement
+            .window_visible(PlacementWindow::History, true);
+        history.window().present();
+        history.focus();
+    }
+
     fn hide_panel_for_insert(&mut self) {
         if let Some(panel) = &self.panel {
+            self.placement.window_visible(PlacementWindow::Panel, false);
             panel.window().set_visible(false);
         }
     }
 
     fn hide_panel_for_clipboard(&mut self) {
         self.hold_clipboard();
+        if self.panel.is_some() {
+            self.placement.window_visible(PlacementWindow::Panel, false);
+        }
         let Some(mut panel) = self.panel.take() else {
             return;
         };
@@ -536,64 +546,21 @@ impl AppState {
     fn render_panel(&mut self) {
         let view = self.controller.session_view();
         let inserting = matches!(&view, Some(SessionView::Inserting { .. }));
+        let show = !inserting
+            && self
+                .panel
+                .as_ref()
+                .is_some_and(|panel| !panel.window().is_visible());
+        if show {
+            self.placement.window_visible(PlacementWindow::Panel, true);
+        }
         if let Some(panel) = self.panel.as_mut() {
             panel.render(view);
-            if !inserting && !panel.window().is_visible() {
+            if show {
                 panel.window().set_visible(true);
                 panel.window().present();
                 panel.focus();
             }
-        }
-        self.schedule_placement();
-    }
-
-    fn schedule_placement(&mut self) {
-        self.placement_generation = self.placement_generation.wrapping_add(1);
-        let generation = self.placement_generation;
-        let weak = self.self_weak.clone();
-        glib::timeout_add_local_once(Duration::from_millis(45), move || {
-            let Some(state) = weak.upgrade() else {
-                return;
-            };
-            let Ok(mut state) = state.try_borrow_mut() else {
-                return;
-            };
-            if state.placement_generation == generation {
-                state.apply_placement(generation, 0);
-            }
-        });
-    }
-
-    fn apply_placement(&mut self, generation: u64, attempt: u32) {
-        let panel_visible = self
-            .panel
-            .as_ref()
-            .is_some_and(|panel| panel.window().is_visible());
-        let history_visible = self
-            .history
-            .as_ref()
-            .is_some_and(|history| history.window().is_visible());
-        if !panel_visible && !history_visible {
-            self.placement.reset();
-            return;
-        }
-        if matches!(
-            self.placement.arrange(panel_visible, history_visible),
-            PlacementOutcome::Pending
-        ) && attempt < 12
-        {
-            let weak = self.self_weak.clone();
-            glib::timeout_add_local_once(Duration::from_millis(25), move || {
-                let Some(state) = weak.upgrade() else {
-                    return;
-                };
-                let Ok(mut state) = state.try_borrow_mut() else {
-                    return;
-                };
-                if state.placement_generation == generation {
-                    state.apply_placement(generation, attempt + 1);
-                }
-            });
         }
     }
 
@@ -684,13 +651,13 @@ fn attach_keys(window: &gtk4::Window, kind: WindowKind, weak: Weak<RefCell<AppSt
     window.add_controller(controller);
 }
 
-pub fn run(controller: Controller) {
+pub fn run(controller: Controller, placement: Rc<dyn Placement>) {
     glib::set_prgname(Some("space.afaser.Dictator"));
     let app = gtk4::Application::builder()
         .application_id("space.afaser.Dictator")
         .flags(gtk4::gio::ApplicationFlags::HANDLES_COMMAND_LINE)
         .build();
-    let state = AppState::new(app.clone(), controller);
+    let state = AppState::new(app.clone(), controller, Rc::clone(&placement));
     let weak = Rc::downgrade(&state);
     app.connect_activate(|_| {});
     app.connect_command_line(move |app, cmdline| {
@@ -710,9 +677,10 @@ pub fn run(controller: Controller) {
         }
         glib::ExitCode::SUCCESS
     });
-    app.connect_startup(|_| {
+    app.connect_startup(move |_| {
         if let Some(display) = gdk::Display::default() {
             style::install(&display);
+            crate::ui::monitors::watch(&display, Rc::clone(&placement));
         }
     });
     let tick_state = Rc::downgrade(&state);

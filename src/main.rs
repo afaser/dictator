@@ -4,9 +4,10 @@ mod cli;
 mod config;
 mod ui;
 
+use std::rc::Rc;
 use std::time::Duration;
 
-use app::{Controller, HistoryStore, Ports};
+use app::{Controller, HistoryStore, Placement, Ports};
 
 fn main() {
     if let Some(info) = cli::InfoRequest::from_args() {
@@ -45,5 +46,6 @@ fn main() {
         Duration::from_secs(300),
         Duration::from_secs(2),
     );
-    ui::run(controller);
+    let placement: Rc<dyn Placement> = Rc::new(adapters::NiriPlacement::new());
+    ui::run(controller, placement);
 }

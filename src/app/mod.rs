@@ -13,8 +13,8 @@ pub use controller::{Controller, CopyOutcome, InsertOutcome, Ports, StartOutcome
 pub use history::{EntryId, HistoryEntry, HistoryError, HistoryState};
 pub use ports::{
     Capture, Clipboard, ClipboardError, HistoryStore, Niri, NiriEvent, PasteError, PasteRequest,
-    PasteResult, Paster, TranscribeError, Transcriber, TranscriptionFailure, TranscriptionRequest,
-    TranscriptionResult,
+    PasteResult, Paster, Placement, PlacementWindow, TranscribeError, Transcriber,
+    TranscriptionFailure, TranscriptionRequest, TranscriptionResult,
 };
 pub use session::SessionView;
 pub use shortcut::{Key, Modifiers, PasteShortcut};

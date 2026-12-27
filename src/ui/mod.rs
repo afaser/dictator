@@ -2,8 +2,8 @@ mod application;
 mod history;
 mod icons;
 mod keys;
+mod monitors;
 mod panel;
-mod placement;
 mod style;
 mod waveform;
 

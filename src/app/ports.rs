@@ -103,6 +103,17 @@ pub trait Niri {
     fn poll_events(&self) -> Vec<NiriEvent>;
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PlacementWindow {
+    Panel,
+    History,
+}
+
+pub trait Placement {
+    fn window_visible(&self, window: PlacementWindow, visible: bool);
+    fn refresh_outputs(&self);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClipboardError;
 
