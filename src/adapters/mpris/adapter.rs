@@ -458,6 +458,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires dbus-daemon"]
     fn pauses_playing_players_deduplicates_aliases_and_excludes_playerctld() {
         let bus = PrivateBus::new();
         let context = glib::MainContext::new();
@@ -525,6 +526,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires dbus-daemon"]
     fn manual_resume_and_repause_is_not_restored_or_paused_again() {
         let bus = PrivateBus::new();
         let context = glib::MainContext::new();
@@ -560,6 +562,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires dbus-daemon"]
     fn track_change_stop_and_replacement_do_not_restore() {
         for scenario in ["track", "stop", "replace"] {
             let bus = PrivateBus::new();
@@ -620,6 +623,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires dbus-daemon"]
     fn rejected_pause_does_not_fallback_to_another_player() {
         let bus = PrivateBus::new();
         let context = glib::MainContext::new();
@@ -662,6 +666,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires dbus-daemon"]
     fn unresponsive_pause_times_out_and_settles_without_restore() {
         let bus = PrivateBus::new();
         let context = glib::MainContext::new();
@@ -689,6 +694,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires dbus-daemon"]
     fn late_confirmed_pause_is_restored_after_cancel() {
         let bus = PrivateBus::new();
         let context = glib::MainContext::new();
@@ -724,6 +730,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires dbus-daemon"]
     fn rejected_or_timed_out_play_does_not_retry_or_fallback() {
         for scenario in ["reject", "timeout"] {
             let bus = PrivateBus::new();
@@ -775,6 +782,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires dbus-daemon"]
     fn no_compatible_players_settles_without_commands() {
         let bus = PrivateBus::new();
         let context = glib::MainContext::new();
@@ -790,6 +798,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires dbus-daemon"]
     fn rapid_restart_before_play_carries_pause_to_new_capture() {
         let bus = PrivateBus::new();
         let context = glib::MainContext::new();
@@ -829,6 +838,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires dbus-daemon"]
     fn rapid_restart_after_dispatched_play_settles_it_then_pauses_again() {
         let bus = PrivateBus::new();
         let context = glib::MainContext::new();
