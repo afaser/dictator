@@ -12,16 +12,22 @@ pub enum CaptureError {
     Worker,
 }
 
+pub enum CaptureOutcome {
+    Stopped { audio: Audio },
+    Cancelled,
+    Failed,
+}
+
 pub enum CaptureEvent {
+    Ready {
+        capture_id: u64,
+    },
     Waveform {
         capture_id: u64,
         slice: WaveformSlice,
     },
-    Stopped {
+    Finished {
         capture_id: u64,
-        audio: Audio,
-    },
-    Error {
-        capture_id: u64,
+        outcome: CaptureOutcome,
     },
 }

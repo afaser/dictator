@@ -19,13 +19,62 @@ use pw::spa::utils::Direction;
 use pw::stream::{StreamBox, StreamFlags, StreamState};
 
 use crate::app::{
-    Audio, Capture, CaptureError, CaptureEvent, MAX_SAMPLES, SAMPLE_RATE, WaveformSlice,
+    Audio, Capture, CaptureError, CaptureEvent, CaptureOutcome, MAX_SAMPLES, SAMPLE_RATE,
+    WaveformSlice,
 };
 
 const SLICE_SAMPLES: usize = SAMPLE_RATE as usize / 50;
 
+struct CaptureControl {
+    stop: AtomicBool,
+    cancel: AtomicBool,
+    failed: AtomicBool,
+    ready: AtomicBool,
+}
+
+impl CaptureControl {
+    fn new() -> Self {
+        Self {
+            stop: AtomicBool::new(false),
+            cancel: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            ready: AtomicBool::new(false),
+        }
+    }
+
+    fn request_stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
+    fn request_cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
+    fn fail(&self) {
+        self.failed.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
+    fn should_exit(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    fn has_failed(&self) -> bool {
+        self.failed.load(Ordering::Relaxed)
+    }
+
+    fn mark_ready(&self) -> bool {
+        !self.ready.swap(true, Ordering::Relaxed)
+    }
+}
+
 struct ActiveCapture {
-    stop: Arc<AtomicBool>,
+    control: Arc<CaptureControl>,
 }
 
 pub struct PipeWireCapture {
@@ -50,40 +99,40 @@ impl PipeWireCapture {
 impl Capture for PipeWireCapture {
     fn start(&mut self, source: Option<String>) -> Result<u64, CaptureError> {
         if let Some(active) = self.active.take() {
-            active.stop.store(true, Ordering::Relaxed);
+            active.control.request_cancel();
         }
         let capture_id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
-        let stop = Arc::new(AtomicBool::new(false));
+        let control = Arc::new(CaptureControl::new());
         let buffer = Arc::new(Mutex::new(CaptureBuffer::new(
             self.sender.clone(),
             capture_id,
-            Arc::clone(&stop),
+            Arc::clone(&control),
         )));
-        let thread_stop = Arc::clone(&stop);
+        let thread_control = Arc::clone(&control);
         let thread_buffer = Arc::clone(&buffer);
         let sender = self.sender.clone();
         let spawn = std::thread::Builder::new()
             .name("dictator-capture".to_string())
             .spawn(move || {
-                run_capture(capture_id, source, thread_stop, thread_buffer, sender);
+                run_capture(capture_id, source, thread_control, thread_buffer, sender);
             });
         if spawn.is_err() {
             return Err(CaptureError::Worker);
         }
-        self.active = Some(ActiveCapture { stop });
+        self.active = Some(ActiveCapture { control });
         Ok(capture_id)
     }
 
     fn stop(&mut self) {
         if let Some(active) = &self.active {
-            active.stop.store(true, Ordering::Relaxed);
+            active.control.request_stop();
         }
     }
 
     fn cancel(&mut self) {
         if let Some(active) = self.active.take() {
-            active.stop.store(true, Ordering::Relaxed);
+            active.control.request_cancel();
         }
     }
 
@@ -99,11 +148,11 @@ struct CaptureBuffer {
     slice_count: usize,
     sender: Sender<CaptureEvent>,
     capture_id: u64,
-    stop: Arc<AtomicBool>,
+    control: Arc<CaptureControl>,
 }
 
 impl CaptureBuffer {
-    fn new(sender: Sender<CaptureEvent>, capture_id: u64, stop: Arc<AtomicBool>) -> Self {
+    fn new(sender: Sender<CaptureEvent>, capture_id: u64, control: Arc<CaptureControl>) -> Self {
         Self {
             samples: Vec::with_capacity(MAX_SAMPLES),
             slice_min: i16::MAX,
@@ -111,14 +160,14 @@ impl CaptureBuffer {
             slice_count: 0,
             sender,
             capture_id,
-            stop,
+            control,
         }
     }
 
     fn append(&mut self, bytes: &[u8]) {
         for chunk in bytes.chunks_exact(2) {
             if self.samples.len() >= MAX_SAMPLES {
-                self.stop.store(true, Ordering::Relaxed);
+                self.control.request_stop();
                 break;
             }
             let sample = i16::from_le_bytes([chunk[0], chunk[1]]);
@@ -148,7 +197,7 @@ impl CaptureBuffer {
 
 struct CaptureUserData {
     buffer: Arc<Mutex<CaptureBuffer>>,
-    stop: Arc<AtomicBool>,
+    control: Arc<CaptureControl>,
     sender: Sender<CaptureEvent>,
     capture_id: u64,
 }
@@ -156,22 +205,28 @@ struct CaptureUserData {
 fn run_capture(
     capture_id: u64,
     source: Option<String>,
-    stop: Arc<AtomicBool>,
+    control: Arc<CaptureControl>,
     buffer: Arc<Mutex<CaptureBuffer>>,
     sender: Sender<CaptureEvent>,
 ) {
-    if run_capture_inner(capture_id, source, stop, buffer, sender.clone()).is_err() {
-        let _ = sender.send(CaptureEvent::Error { capture_id });
-    }
+    let outcome = match run_capture_inner(capture_id, source, &control, buffer, sender.clone()) {
+        Ok(outcome) => outcome,
+        Err(_) if control.is_cancelled() => CaptureOutcome::Cancelled,
+        Err(_) => CaptureOutcome::Failed,
+    };
+    let _ = sender.send(CaptureEvent::Finished {
+        capture_id,
+        outcome,
+    });
 }
 
 fn run_capture_inner(
     capture_id: u64,
     source: Option<String>,
-    stop: Arc<AtomicBool>,
+    control: &Arc<CaptureControl>,
     buffer: Arc<Mutex<CaptureBuffer>>,
     sender: Sender<CaptureEvent>,
-) -> Result<(), CaptureError> {
+) -> Result<CaptureOutcome, CaptureError> {
     if let Some(source) = &source {
         if !source_exists(source) {
             return Err(CaptureError::Unavailable);
@@ -183,6 +238,13 @@ fn run_capture_inner(
     let core = context
         .connect_rc(None)
         .map_err(|_| CaptureError::Unavailable)?;
+    let core_control = Arc::clone(control);
+    let core_listener = core
+        .add_listener_local()
+        .info(|_| {})
+        .done(|_, _| {})
+        .error(move |_, _, _, _| core_control.fail())
+        .register();
     let mut props = properties! {
         *pw::keys::MEDIA_TYPE => "Audio",
         *pw::keys::MEDIA_CATEGORY => "Capture",
@@ -195,21 +257,22 @@ fn run_capture_inner(
         StreamBox::new(&core, "dictator-capture", props).map_err(|_| CaptureError::Unavailable)?;
     let user_data = CaptureUserData {
         buffer: Arc::clone(&buffer),
-        stop: Arc::clone(&stop),
+        control: Arc::clone(control),
         sender: sender.clone(),
         capture_id,
     };
     let listener = stream
         .add_local_listener_with_user_data(user_data)
-        .state_changed(|_stream, user_data, _old, new| {
-            if let StreamState::Error(_) = new {
-                if !user_data.stop.load(Ordering::Relaxed) {
-                    let _ = user_data.sender.send(CaptureEvent::Error {
+        .state_changed(|_stream, user_data, _old, new| match new {
+            StreamState::Streaming => {
+                if user_data.control.mark_ready() {
+                    let _ = user_data.sender.send(CaptureEvent::Ready {
                         capture_id: user_data.capture_id,
                     });
-                    user_data.stop.store(true, Ordering::Relaxed);
                 }
             }
+            StreamState::Error(_) => user_data.control.fail(),
+            _ => {}
         })
         .param_changed(|_stream, user_data, id, param| {
             let Some(param) = param else {
@@ -219,11 +282,11 @@ fn run_capture_inner(
                 return;
             }
             let Ok((media_type, media_subtype)) = format_utils::parse_format(param) else {
-                fail_capture(user_data);
+                user_data.control.fail();
                 return;
             };
             if media_type != MediaType::Audio || media_subtype != MediaSubtype::Raw {
-                fail_capture(user_data);
+                user_data.control.fail();
                 return;
             }
             let mut format = AudioInfoRaw::new();
@@ -232,7 +295,7 @@ fn run_capture_inner(
                 || format.rate() != SAMPLE_RATE
                 || format.channels() != 1
             {
-                fail_capture(user_data);
+                user_data.control.fail();
             }
         })
         .process(|stream, user_data| {
@@ -257,7 +320,7 @@ fn run_capture_inner(
             if let Ok(mut buffer) = user_data.buffer.lock() {
                 buffer.append(slice);
             } else {
-                user_data.stop.store(true, Ordering::Relaxed);
+                user_data.control.fail();
             }
         })
         .register()
@@ -287,9 +350,9 @@ fn run_capture_inner(
         )
         .map_err(|_| CaptureError::Unavailable)?;
     let timer_loop = main_loop.clone();
-    let timer_stop = Arc::clone(&stop);
+    let timer_control = Arc::clone(control);
     let timer = main_loop.loop_().add_timer(move |_| {
-        if timer_stop.load(Ordering::Relaxed) {
+        if timer_control.should_exit() {
             timer_loop.quit();
         }
     });
@@ -302,22 +365,24 @@ fn run_capture_inner(
     let _ = stream.disconnect();
     drop(listener);
     drop(stream);
+    drop(core_listener);
     drop(core);
     drop(context);
     drop(main_loop);
-    let audio = match buffer.lock() {
-        Ok(mut buffer) => buffer.take_audio(),
-        Err(_) => None,
+    let outcome = if control.is_cancelled() {
+        CaptureOutcome::Cancelled
+    } else if control.has_failed() || !control.should_exit() {
+        CaptureOutcome::Failed
+    } else {
+        match buffer.lock() {
+            Ok(mut buffer) => match buffer.take_audio() {
+                Some(audio) => CaptureOutcome::Stopped { audio },
+                None => CaptureOutcome::Failed,
+            },
+            Err(_) => CaptureOutcome::Failed,
+        }
     };
-    match audio {
-        Some(audio) => {
-            let _ = sender.send(CaptureEvent::Stopped { capture_id, audio });
-        }
-        None => {
-            let _ = sender.send(CaptureEvent::Error { capture_id });
-        }
-    }
-    Ok(())
+    Ok(outcome)
 }
 
 fn source_exists(source: &str) -> bool {
@@ -372,11 +437,149 @@ fn source_exists(source: &str) -> bool {
         .any(|(name, serial)| name == source || serial == source)
 }
 
-fn fail_capture(user_data: &mut CaptureUserData) {
-    if !user_data.stop.load(Ordering::Relaxed) {
-        let _ = user_data.sender.send(CaptureEvent::Error {
-            capture_id: user_data.capture_id,
-        });
-        user_data.stop.store(true, Ordering::Relaxed);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn wait_event(
+        capture: &mut PipeWireCapture,
+        timeout: Duration,
+        mut predicate: impl FnMut(&CaptureEvent) -> bool,
+    ) -> Option<CaptureEvent> {
+        let start = Instant::now();
+        loop {
+            if let Some(event) = capture.poll().into_iter().find(|event| predicate(event)) {
+                return Some(event);
+            }
+            if start.elapsed() >= timeout {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn collect_events(capture: &mut PipeWireCapture, duration: Duration) -> Vec<CaptureEvent> {
+        let start = Instant::now();
+        let mut events = Vec::new();
+        while start.elapsed() < duration {
+            events.extend(capture.poll());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        events
+    }
+
+    #[test]
+    fn pcm_limit_requests_stop_and_keeps_max_samples() {
+        let (sender, _receiver) = channel();
+        let control = Arc::new(CaptureControl::new());
+        let mut buffer = CaptureBuffer::new(sender, 1, Arc::clone(&control));
+        let bytes = vec![0u8; (MAX_SAMPLES + 16) * 2];
+
+        buffer.append(&bytes);
+
+        assert!(control.should_exit());
+        assert!(!control.has_failed());
+        assert!(!control.is_cancelled());
+        let audio = buffer.take_audio().unwrap();
+        assert_eq!(audio.samples().len(), MAX_SAMPLES);
+    }
+
+    #[test]
+    #[ignore = "requires isolated PipeWire daemon with test-source"]
+    fn pipewire_capture_outcomes_on_isolated_instance() {
+        let mut capture = PipeWireCapture::new();
+
+        let stopped_id = capture.start(Some("test-source".to_string())).unwrap();
+        assert!(matches!(
+            wait_event(&mut capture, Duration::from_secs(3), |event| {
+                matches!(event, CaptureEvent::Ready { capture_id } if *capture_id == stopped_id)
+            }),
+            Some(CaptureEvent::Ready { .. })
+        ));
+        std::thread::sleep(Duration::from_millis(150));
+        capture.stop();
+        let terminal = wait_event(
+            &mut capture,
+            Duration::from_secs(3),
+            |event| matches!(event, CaptureEvent::Finished { capture_id, .. } if *capture_id == stopped_id),
+        );
+        let Some(CaptureEvent::Finished { outcome, .. }) = terminal else {
+            panic!("capture did not produce a terminal outcome");
+        };
+        match outcome {
+            CaptureOutcome::Stopped { audio } => assert!(!audio.samples().is_empty()),
+            _ => panic!("stop did not produce captured audio"),
+        }
+        assert!(
+            collect_events(&mut capture, Duration::from_millis(100))
+                .iter()
+                .all(|event| !matches!(event, CaptureEvent::Finished { .. }))
+        );
+
+        let cancelled_id = capture.start(Some("test-source".to_string())).unwrap();
+        assert!(matches!(
+            wait_event(&mut capture, Duration::from_secs(3), |event| {
+                matches!(event, CaptureEvent::Ready { capture_id } if *capture_id == cancelled_id)
+            }),
+            Some(CaptureEvent::Ready { .. })
+        ));
+        capture.cancel();
+        assert!(matches!(
+            wait_event(&mut capture, Duration::from_secs(3), |event| {
+                matches!(event, CaptureEvent::Finished { capture_id, .. } if *capture_id == cancelled_id)
+            }),
+            Some(CaptureEvent::Finished {
+                outcome: CaptureOutcome::Cancelled,
+                ..
+            })
+        ));
+        assert!(
+            collect_events(&mut capture, Duration::from_millis(100))
+                .iter()
+                .all(|event| !matches!(event, CaptureEvent::Finished { .. }))
+        );
+
+        let failed_id = capture
+            .start(Some("dictator-missing-source".to_string()))
+            .unwrap();
+        assert!(matches!(
+            wait_event(&mut capture, Duration::from_secs(3), |event| {
+                matches!(event, CaptureEvent::Finished { capture_id, .. } if *capture_id == failed_id)
+            }),
+            Some(CaptureEvent::Finished {
+                outcome: CaptureOutcome::Failed,
+                ..
+            })
+        ));
+        assert!(
+            collect_events(&mut capture, Duration::from_millis(100))
+                .iter()
+                .all(|event| !matches!(event, CaptureEvent::Finished { .. }))
+        );
+
+        let error_id = capture.start(Some("test-source".to_string())).unwrap();
+        assert!(matches!(
+            wait_event(&mut capture, Duration::from_secs(3), |event| {
+                matches!(event, CaptureEvent::Ready { capture_id } if *capture_id == error_id)
+            }),
+            Some(CaptureEvent::Ready { .. })
+        ));
+        let pid = std::env::var("DICTATOR_PIPEWIRE_PID")
+            .expect("DICTATOR_PIPEWIRE_PID must point to the isolated daemon")
+            .parse::<i32>()
+            .unwrap();
+        unsafe {
+            libc::kill(pid, libc::SIGTERM);
+        }
+        assert!(matches!(
+            wait_event(&mut capture, Duration::from_secs(3), |event| {
+                matches!(event, CaptureEvent::Finished { capture_id, .. } if *capture_id == error_id)
+            }),
+            Some(CaptureEvent::Finished {
+                outcome: CaptureOutcome::Failed,
+                ..
+            })
+        ));
     }
 }

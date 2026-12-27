@@ -36,6 +36,7 @@ fn main() {
         niri: Box::new(adapters::NiriIpc::new()),
         clipboard: Box::new(adapters::GdkClipboard::new()),
         history_store,
+        media: Box::new(adapters::MprisMedia::new()),
     };
     let controller = Controller::new(
         config,
@@ -45,6 +46,7 @@ fn main() {
         ports,
         Duration::from_secs(300),
         Duration::from_secs(2),
+        Duration::from_secs(3),
     );
     let placement: Rc<dyn Placement> = Rc::new(adapters::NiriPlacement::new());
     ui::run(controller, placement);

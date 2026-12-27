@@ -82,7 +82,7 @@ pub struct Session {
     target: Option<Target>,
     phase: Phase,
     capture_id: Option<u64>,
-    audio_seen: bool,
+    ready: bool,
     started: Option<Instant>,
 }
 
@@ -98,7 +98,7 @@ impl Session {
             target,
             phase: Phase::Recording,
             capture_id: Some(capture_id),
-            audio_seen: false,
+            ready: false,
             started: Some(started),
         }
     }
@@ -109,7 +109,7 @@ impl Session {
             target: None,
             phase,
             capture_id: None,
-            audio_seen: false,
+            ready: false,
             started: None,
         }
     }
@@ -130,12 +130,16 @@ impl Session {
         self.started
     }
 
-    pub fn audio_seen(&self) -> bool {
-        self.audio_seen
+    pub fn ready(&self) -> bool {
+        self.ready
     }
 
-    pub fn mark_audio_seen(&mut self) {
-        self.audio_seen = true;
+    pub fn mark_ready(&mut self) -> bool {
+        if self.ready {
+            return false;
+        }
+        self.ready = true;
+        true
     }
 
     pub(crate) fn phase(&self) -> &Phase {
@@ -176,8 +180,8 @@ impl Session {
         true
     }
 
-    pub fn finish_capture(&mut self) -> bool {
-        if !matches!(self.phase, Phase::Stopping) {
+    pub fn finish_recording(&mut self) -> bool {
+        if !matches!(self.phase, Phase::Recording | Phase::Stopping) {
             return false;
         }
         self.phase = Phase::Processing;
@@ -385,7 +389,7 @@ mod tests {
         let mut session = Session::recording(SessionId::new(1), Some(target(7)), 3, Instant::now());
 
         assert!(session.begin_stopping());
-        assert!(session.finish_capture());
+        assert!(session.finish_recording());
 
         assert!(matches!(session.phase(), Phase::Processing));
     }
@@ -394,7 +398,7 @@ mod tests {
     fn empty_transcription_creates_no_entry() {
         let mut session = Session::recording(SessionId::new(1), Some(target(7)), 3, Instant::now());
         session.begin_stopping();
-        session.finish_capture();
+        session.finish_recording();
 
         assert!(session.transcription_completed("   \n".to_string(), Ok(entry_id())));
 
@@ -406,7 +410,7 @@ mod tests {
     fn failed_transcription_keeps_audio_for_retry() {
         let mut session = Session::recording(SessionId::new(1), Some(target(7)), 3, Instant::now());
         session.begin_stopping();
-        session.finish_capture();
+        session.finish_recording();
         let audio = Audio::new(vec![1, 2, 3]).unwrap();
 
         assert!(session.transcription_failed(audio, TranscribeError::Transient));
@@ -420,7 +424,7 @@ mod tests {
     fn save_failure_keeps_draft_and_retry_restores_review() {
         let mut session = Session::recording(SessionId::new(1), Some(target(7)), 3, Instant::now());
         session.begin_stopping();
-        session.finish_capture();
+        session.finish_recording();
         session.transcription_completed("text".to_string(), Err(()));
 
         assert!(matches!(session.phase(), Phase::SaveFailed { .. }));
@@ -432,7 +436,7 @@ mod tests {
     fn insert_failure_keeps_draft_for_copy() {
         let mut session = Session::recording(SessionId::new(1), Some(target(7)), 3, Instant::now());
         session.begin_stopping();
-        session.finish_capture();
+        session.finish_recording();
         session.transcription_completed("text".to_string(), Ok(entry_id()));
         session.begin_inserting();
 
@@ -463,7 +467,7 @@ mod tests {
     fn editing_only_applies_to_review_and_save_failed() {
         let mut session = Session::recording(SessionId::new(1), Some(target(7)), 3, Instant::now());
         session.begin_stopping();
-        session.finish_capture();
+        session.finish_recording();
         session.transcription_completed("old".to_string(), Ok(entry_id()));
 
         assert!(session.edit_draft("new".to_string()));
@@ -476,7 +480,7 @@ mod tests {
     fn deleting_entry_clears_session_entry_id() {
         let mut session = Session::recording(SessionId::new(1), Some(target(7)), 3, Instant::now());
         session.begin_stopping();
-        session.finish_capture();
+        session.finish_recording();
         session.transcription_completed("text".to_string(), Ok(entry_id()));
 
         assert!(session.clear_entry_id(&entry_id()));

@@ -56,6 +56,7 @@ pub(crate) struct AppState {
     escape: EscapeThrottle,
     last_g: Option<Instant>,
     hold_guard: Option<gtk4::gio::ApplicationHoldGuard>,
+    cleanup_hold: Option<gtk4::gio::ApplicationHoldGuard>,
     placement: Rc<dyn Placement>,
     self_weak: Weak<RefCell<AppState>>,
 }
@@ -75,6 +76,7 @@ impl AppState {
             escape: EscapeThrottle::new(),
             last_g: None,
             hold_guard: None,
+            cleanup_hold: None,
             placement,
             self_weak: Weak::new(),
         }));
@@ -118,6 +120,7 @@ impl AppState {
 
     pub(crate) fn close_panel(&mut self) {
         self.controller.cancel();
+        self.sync_cleanup_hold();
         if let Some(panel) = self.panel.take() {
             self.placement.window_visible(PlacementWindow::Panel, false);
             panel.window().close();
@@ -186,6 +189,7 @@ impl AppState {
 
     pub(crate) fn handle_panel_close_request(&mut self) -> glib::Propagation {
         self.controller.cancel();
+        self.sync_cleanup_hold();
         if let Some(mut panel) = self.panel.take() {
             self.placement.window_visible(PlacementWindow::Panel, false);
             panel.stop_waveform();
@@ -571,8 +575,19 @@ impl AppState {
         }
     }
 
+    fn sync_cleanup_hold(&mut self) {
+        if self.controller.cleanup_pending() {
+            if self.cleanup_hold.is_none() {
+                self.cleanup_hold = Some(self.app.hold());
+            }
+        } else {
+            self.cleanup_hold = None;
+        }
+    }
+
     fn tick(&mut self) {
         let outcome: TickOutcome = self.controller.tick();
+        self.sync_cleanup_hold();
         if !outcome.waveform.is_empty() {
             if let Some(panel) = self.panel.as_mut() {
                 for slice in outcome.waveform {

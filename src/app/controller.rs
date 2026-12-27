@@ -1,8 +1,10 @@
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use crate::app::audio::Audio;
-use crate::app::capture::{CaptureEvent, WaveformSlice};
+use crate::app::capture::{CaptureEvent, CaptureOutcome, WaveformSlice};
 use crate::app::history::HistoryState;
+use crate::app::media::{Media, MediaEvent};
 use crate::app::ports::{
     Capture, Clipboard, HistoryStore, Niri, NiriEvent, PasteError, PasteRequest, PasteResult,
     Paster, Transcriber, TranscriptionRequest, TranscriptionResult,
@@ -17,6 +19,23 @@ pub struct Ports {
     pub niri: Box<dyn Niri>,
     pub clipboard: Box<dyn Clipboard>,
     pub history_store: Box<dyn HistoryStore>,
+    pub media: Box<dyn Media>,
+}
+
+struct CaptureCleanup {
+    termination_started: Option<Instant>,
+    finished_at: Option<Instant>,
+    media_settled: bool,
+}
+
+impl CaptureCleanup {
+    fn new() -> Self {
+        Self {
+            termination_started: None,
+            finished_at: None,
+            media_settled: false,
+        }
+    }
 }
 
 pub enum StartOutcome {
@@ -54,6 +73,8 @@ pub struct Controller {
     ports: Ports,
     record_cap: Duration,
     startup_timeout: Duration,
+    cleanup_timeout: Duration,
+    captures: HashMap<u64, CaptureCleanup>,
 }
 
 impl Controller {
@@ -65,6 +86,7 @@ impl Controller {
         ports: Ports,
         record_cap: Duration,
         startup_timeout: Duration,
+        cleanup_timeout: Duration,
     ) -> Self {
         Self {
             session: None,
@@ -77,6 +99,8 @@ impl Controller {
             ports,
             record_cap,
             startup_timeout,
+            cleanup_timeout,
+            captures: HashMap::new(),
         }
     }
 
@@ -102,6 +126,8 @@ impl Controller {
                 return StartOutcome::Started;
             }
         };
+        self.captures.insert(capture_id, CaptureCleanup::new());
+        self.ports.media.capture_started(capture_id);
         self.session = Some(Session::recording(id, target, capture_id, Instant::now()));
         StartOutcome::Started
     }
@@ -113,6 +139,17 @@ impl Controller {
         for event in capture_events {
             changed |= self.handle_capture_event(event, &mut waveform);
         }
+        let media_events = self.ports.media.poll();
+        for event in media_events {
+            match event {
+                MediaEvent::Settled { capture_id } => {
+                    if let Some(cleanup) = self.captures.get_mut(&capture_id) {
+                        cleanup.media_settled = true;
+                    }
+                }
+            }
+        }
+        self.prune_cleanup();
         changed |= self.check_recording_limits();
         let niri_events = self.ports.niri.poll_events();
         for event in niri_events {
@@ -136,17 +173,56 @@ impl Controller {
             .map(|session| session.begin_stopping())
             .unwrap_or(false);
         if started {
+            let capture_id = self
+                .session
+                .as_ref()
+                .and_then(|session| session.capture_id());
             self.ports.capture.stop();
+            if let Some(capture_id) = capture_id {
+                self.begin_termination(capture_id);
+            }
         }
         started
     }
 
     pub fn cancel(&mut self) -> bool {
-        if self.session.take().is_none() {
+        let Some(session) = self.session.take() else {
             return false;
-        }
+        };
+        let capture_id = session.capture_id();
         self.ports.capture.cancel();
+        if let Some(capture_id) = capture_id {
+            self.begin_termination(capture_id);
+        }
         true
+    }
+
+    pub fn cleanup_pending(&self) -> bool {
+        let now = Instant::now();
+        self.captures.values().any(|cleanup| {
+            if let Some(finished_at) = cleanup.finished_at {
+                !cleanup.media_settled
+                    && now.saturating_duration_since(finished_at) < self.cleanup_timeout
+            } else if let Some(termination_started) = cleanup.termination_started {
+                now.saturating_duration_since(termination_started) < self.cleanup_timeout
+            } else {
+                false
+            }
+        })
+    }
+
+    fn prune_cleanup(&mut self) {
+        let now = Instant::now();
+        self.captures.retain(|_, cleanup| {
+            if let Some(finished_at) = cleanup.finished_at {
+                !cleanup.media_settled
+                    && now.saturating_duration_since(finished_at) < self.cleanup_timeout
+            } else if let Some(termination_started) = cleanup.termination_started {
+                now.saturating_duration_since(termination_started) < self.cleanup_timeout
+            } else {
+                true
+            }
+        });
     }
 
     pub fn retry_transcription(&mut self) -> bool {
@@ -354,12 +430,35 @@ impl Controller {
         }
     }
 
+    fn begin_termination(&mut self, capture_id: u64) {
+        self.ports.media.stop_pausing(capture_id);
+        if let Some(cleanup) = self.captures.get_mut(&capture_id) {
+            if cleanup.termination_started.is_none() {
+                cleanup.termination_started = Some(Instant::now());
+            }
+        }
+    }
+
     fn handle_capture_event(
         &mut self,
         event: CaptureEvent,
         waveform: &mut Vec<WaveformSlice>,
     ) -> bool {
         match event {
+            CaptureEvent::Ready { capture_id } => {
+                let Some(session) = self.session.as_mut() else {
+                    return false;
+                };
+                if session.capture_id() != Some(capture_id)
+                    || !matches!(session.phase(), Phase::Recording)
+                {
+                    return false;
+                }
+                if session.mark_ready() {
+                    self.ports.media.recording_ready(capture_id);
+                }
+                false
+            }
             CaptureEvent::Waveform { capture_id, slice } => {
                 let Some(session) = self.session.as_mut() else {
                     return false;
@@ -369,39 +468,47 @@ impl Controller {
                 {
                     return false;
                 }
-                session.mark_audio_seen();
                 waveform.push(slice);
                 false
             }
-            CaptureEvent::Stopped { capture_id, audio } => {
-                let action = self.session.as_mut().and_then(|session| {
-                    if session.capture_id() != Some(capture_id) {
-                        return None;
-                    }
-                    match session.phase() {
-                        Phase::Stopping => session.finish_capture().then_some(true),
-                        Phase::Recording => session.capture_failed().then_some(false),
-                        _ => None,
-                    }
-                });
-                match action {
-                    Some(true) => {
-                        self.start_transcription(audio);
-                        true
-                    }
-                    Some(false) => true,
-                    None => false,
+            CaptureEvent::Finished {
+                capture_id,
+                outcome,
+            } => self.handle_capture_finished(capture_id, outcome),
+        }
+    }
+
+    fn handle_capture_finished(&mut self, capture_id: u64, outcome: CaptureOutcome) -> bool {
+        if let Some(cleanup) = self.captures.get_mut(&capture_id) {
+            cleanup.finished_at = Some(Instant::now());
+        }
+        self.ports.media.capture_finished(capture_id);
+        let matches = self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.capture_id() == Some(capture_id));
+        if !matches {
+            return false;
+        }
+        match outcome {
+            CaptureOutcome::Stopped { audio } => {
+                let finished = self
+                    .session
+                    .as_mut()
+                    .map(|session| session.finish_recording())
+                    .unwrap_or(false);
+                if finished {
+                    self.start_transcription(audio);
+                    true
+                } else {
+                    false
                 }
             }
-            CaptureEvent::Error { capture_id } => {
-                let Some(session) = self.session.as_mut() else {
-                    return false;
-                };
-                if session.capture_id() != Some(capture_id) {
-                    return false;
-                }
-                session.capture_failed()
-            }
+            CaptureOutcome::Cancelled | CaptureOutcome::Failed => self
+                .session
+                .as_mut()
+                .map(|session| session.capture_failed())
+                .unwrap_or(false),
         }
     }
 
@@ -410,27 +517,39 @@ impl Controller {
             .session
             .as_ref()
             .and_then(|session| match session.phase() {
-                Phase::Recording => Some((session.started(), session.audio_seen())),
+                Phase::Recording => {
+                    Some((session.started(), session.ready(), session.capture_id()))
+                }
                 _ => None,
             });
-        let Some((started, audio_seen)) = recording else {
+        let Some((started, ready, capture_id)) = recording else {
             return false;
         };
         let Some(started) = started else {
             return false;
         };
         let elapsed = started.elapsed();
-        if !audio_seen && elapsed >= self.startup_timeout {
+        if !ready && elapsed >= self.startup_timeout {
             self.ports.capture.cancel();
             if let Some(session) = self.session.as_mut() {
                 session.capture_failed();
             }
+            if let Some(capture_id) = capture_id {
+                self.begin_termination(capture_id);
+            }
             return true;
         }
         if elapsed >= self.record_cap {
-            self.ports.capture.stop();
-            if let Some(session) = self.session.as_mut() {
-                session.begin_stopping();
+            let stopping = self
+                .session
+                .as_mut()
+                .map(|session| session.begin_stopping())
+                .unwrap_or(false);
+            if stopping {
+                self.ports.capture.stop();
+                if let Some(capture_id) = capture_id {
+                    self.begin_termination(capture_id);
+                }
             }
             return true;
         }
@@ -516,8 +635,9 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::capture::{CaptureError, CaptureEvent, WaveformSlice};
+    use crate::app::capture::{CaptureError, CaptureEvent, CaptureOutcome, WaveformSlice};
     use crate::app::history::{EntryId, HistoryEntry, HistoryError};
+    use crate::app::media::{Media, MediaEvent};
     use crate::app::ports::{
         Capture, Clipboard, ClipboardError, HistoryStore, Niri, NiriEvent, PasteError,
         PasteRequest, PasteResult, Paster, TranscribeError, Transcriber, TranscriptionFailure,
@@ -722,6 +842,40 @@ mod tests {
         }
     }
 
+    struct FakeMediaState {
+        started: Vec<u64>,
+        ready: Vec<u64>,
+        stopped_pausing: Vec<u64>,
+        finished: Vec<u64>,
+        events: VecDeque<MediaEvent>,
+    }
+
+    struct FakeMedia {
+        state: Arc<Mutex<FakeMediaState>>,
+    }
+
+    impl Media for FakeMedia {
+        fn capture_started(&mut self, capture_id: u64) {
+            self.state.lock().unwrap().started.push(capture_id);
+        }
+
+        fn recording_ready(&mut self, capture_id: u64) {
+            self.state.lock().unwrap().ready.push(capture_id);
+        }
+
+        fn stop_pausing(&mut self, capture_id: u64) {
+            self.state.lock().unwrap().stopped_pausing.push(capture_id);
+        }
+
+        fn capture_finished(&mut self, capture_id: u64) {
+            self.state.lock().unwrap().finished.push(capture_id);
+        }
+
+        fn poll(&mut self) -> Vec<MediaEvent> {
+            self.state.lock().unwrap().events.drain(..).collect()
+        }
+    }
+
     struct Fixture {
         controller: Controller,
         capture: Arc<Mutex<FakeCaptureState>>,
@@ -730,6 +884,7 @@ mod tests {
         niri: Arc<Mutex<FakeNiriState>>,
         clipboard: Arc<Mutex<FakeClipboardState>>,
         history: Arc<Mutex<FakeHistoryStoreState>>,
+        media: Arc<Mutex<FakeMediaState>>,
     }
 
     fn target(id: u64) -> Target {
@@ -786,6 +941,13 @@ mod tests {
             fail_update: false,
             fail_delete: false,
         }));
+        let media = Arc::new(Mutex::new(FakeMediaState {
+            started: Vec::new(),
+            ready: Vec::new(),
+            stopped_pausing: Vec::new(),
+            finished: Vec::new(),
+            events: VecDeque::new(),
+        }));
         let ports = Ports {
             capture: Box::new(FakeCapture {
                 state: Arc::clone(&capture),
@@ -805,6 +967,9 @@ mod tests {
             history_store: Box::new(FakeHistoryStore {
                 state: Arc::clone(&history),
             }),
+            media: Box::new(FakeMedia {
+                state: Arc::clone(&media),
+            }),
         };
         let controller = Controller::new(
             config,
@@ -814,6 +979,7 @@ mod tests {
             ports,
             record_cap,
             startup_timeout,
+            Duration::from_secs(5),
         );
         Fixture {
             controller,
@@ -823,6 +989,7 @@ mod tests {
             niri,
             clipboard,
             history,
+            media,
         }
     }
 
@@ -841,13 +1008,38 @@ mod tests {
         fixture.controller.session.as_ref().unwrap().id()
     }
 
-    fn push_stopped(fixture: &Fixture, capture_id: u64, audio: Audio) {
+    fn push_ready(fixture: &Fixture, capture_id: u64) {
         fixture
             .capture
             .lock()
             .unwrap()
             .events
-            .push_back(CaptureEvent::Stopped { capture_id, audio });
+            .push_back(CaptureEvent::Ready { capture_id });
+    }
+
+    fn push_finished(fixture: &Fixture, capture_id: u64, outcome: CaptureOutcome) {
+        fixture
+            .capture
+            .lock()
+            .unwrap()
+            .events
+            .push_back(CaptureEvent::Finished {
+                capture_id,
+                outcome,
+            });
+    }
+
+    fn push_stopped(fixture: &Fixture, capture_id: u64, audio: Audio) {
+        push_finished(fixture, capture_id, CaptureOutcome::Stopped { audio });
+    }
+
+    fn push_media_settled(fixture: &Fixture, capture_id: u64) {
+        fixture
+            .media
+            .lock()
+            .unwrap()
+            .events
+            .push_back(MediaEvent::Settled { capture_id });
     }
 
     fn push_transcription(
@@ -1346,5 +1538,375 @@ mod tests {
 
         assert!(fixture.capture.lock().unwrap().started.is_empty());
         assert!(fixture.controller.history_state().loaded());
+    }
+
+    fn start_ready(fixture: &mut Fixture) -> (SessionId, u64) {
+        fixture.controller.start_dictation();
+        let session = session_id(fixture);
+        let capture_id = fixture
+            .controller
+            .session
+            .as_ref()
+            .unwrap()
+            .capture_id()
+            .unwrap();
+        push_ready(fixture, capture_id);
+        fixture.controller.tick();
+        (session, capture_id)
+    }
+
+    #[test]
+    fn media_waits_for_readiness_and_hotkey_repeats_do_not_pause_again() {
+        let mut fixture = fixture();
+
+        fixture.controller.start_dictation();
+        let capture_id = fixture
+            .controller
+            .session
+            .as_ref()
+            .unwrap()
+            .capture_id()
+            .unwrap();
+        fixture.controller.tick();
+        assert_eq!(fixture.media.lock().unwrap().started, vec![capture_id]);
+        assert!(fixture.media.lock().unwrap().ready.is_empty());
+
+        push_ready(&fixture, capture_id);
+        fixture.controller.tick();
+        assert_eq!(fixture.media.lock().unwrap().ready, vec![capture_id]);
+
+        assert!(matches!(
+            fixture.controller.start_dictation(),
+            StartOutcome::PresentPanel
+        ));
+        push_ready(&fixture, capture_id);
+        fixture.controller.tick();
+        assert_eq!(fixture.media.lock().unwrap().ready, vec![capture_id]);
+    }
+
+    #[test]
+    fn stop_restores_media_at_teardown_before_transcription_without_waiting() {
+        let mut fixture = fixture();
+        let (_session, capture_id) = start_ready(&mut fixture);
+
+        assert!(fixture.controller.stop_recording());
+        assert_eq!(
+            fixture.media.lock().unwrap().stopped_pausing,
+            vec![capture_id]
+        );
+        push_stopped(&fixture, capture_id, audio());
+        fixture.controller.tick();
+
+        assert_eq!(fixture.media.lock().unwrap().finished, vec![capture_id]);
+        assert_eq!(fixture.transcriber.lock().unwrap().requests.len(), 1);
+        assert!(matches!(
+            fixture.controller.session_view(),
+            Some(SessionView::Processing)
+        ));
+        assert!(fixture.controller.cleanup_pending());
+
+        push_media_settled(&fixture, capture_id);
+        fixture.controller.tick();
+        assert!(!fixture.controller.cleanup_pending());
+        assert_eq!(fixture.transcriber.lock().unwrap().requests.len(), 1);
+    }
+
+    #[test]
+    fn pcm_limit_terminal_transcribes_and_restores_media() {
+        let mut fixture = fixture();
+        let (_session, capture_id) = start_ready(&mut fixture);
+
+        push_stopped(&fixture, capture_id, audio());
+        fixture.controller.tick();
+
+        assert_eq!(fixture.transcriber.lock().unwrap().requests.len(), 1);
+        assert_eq!(fixture.media.lock().unwrap().finished, vec![capture_id]);
+        assert!(matches!(
+            fixture.controller.session_view(),
+            Some(SessionView::Processing)
+        ));
+    }
+
+    #[test]
+    fn cancel_holds_cleanup_until_terminal_then_media_settle() {
+        let mut fixture = fixture();
+        let (_session, capture_id) = start_ready(&mut fixture);
+
+        assert!(fixture.controller.cancel());
+        assert!(fixture.controller.session.is_none());
+        assert_eq!(
+            fixture.media.lock().unwrap().stopped_pausing,
+            vec![capture_id]
+        );
+        assert!(fixture.controller.cleanup_pending());
+
+        push_finished(&fixture, capture_id, CaptureOutcome::Cancelled);
+        fixture.controller.tick();
+        assert_eq!(fixture.media.lock().unwrap().finished, vec![capture_id]);
+        assert!(fixture.transcriber.lock().unwrap().requests.is_empty());
+        assert!(fixture.controller.cleanup_pending());
+
+        push_media_settled(&fixture, capture_id);
+        fixture.controller.tick();
+        assert!(!fixture.controller.cleanup_pending());
+    }
+
+    #[test]
+    fn late_previous_capture_events_do_not_touch_new_session() {
+        let mut fixture = fixture();
+        let (_old_session, old_capture) = start_ready(&mut fixture);
+        fixture.controller.cancel();
+        let (_new_session, new_capture) = start_ready(&mut fixture);
+
+        push_finished(
+            &fixture,
+            old_capture,
+            CaptureOutcome::Stopped { audio: audio() },
+        );
+        push_ready(&fixture, old_capture);
+        fixture.controller.tick();
+
+        assert!(matches!(
+            fixture.controller.session_view(),
+            Some(SessionView::Recording { .. })
+        ));
+        assert_eq!(fixture.transcriber.lock().unwrap().requests.len(), 0);
+        assert_eq!(
+            fixture.media.lock().unwrap().ready,
+            vec![old_capture, new_capture]
+        );
+        assert_eq!(fixture.media.lock().unwrap().finished, vec![old_capture]);
+    }
+
+    #[test]
+    fn microphone_failure_and_startup_timeout_restore_media_without_transcription() {
+        let mut fixture = fixture();
+        let (_session, capture_id) = start_ready(&mut fixture);
+
+        push_finished(&fixture, capture_id, CaptureOutcome::Failed);
+        fixture.controller.tick();
+        assert!(matches!(
+            fixture.controller.session_view(),
+            Some(SessionView::MicUnavailable)
+        ));
+        assert_eq!(fixture.media.lock().unwrap().finished, vec![capture_id]);
+        assert!(fixture.transcriber.lock().unwrap().requests.is_empty());
+
+        let mut timeout_fixture = fixture_with(
+            Config::default(),
+            None,
+            Some(Key::for_test("secret")),
+            None,
+            Duration::from_secs(5),
+            Duration::from_millis(20),
+        );
+        timeout_fixture.controller.start_dictation();
+        let timeout_capture = timeout_fixture
+            .controller
+            .session
+            .as_ref()
+            .unwrap()
+            .capture_id()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        timeout_fixture.controller.tick();
+        assert!(matches!(
+            timeout_fixture.controller.session_view(),
+            Some(SessionView::MicUnavailable)
+        ));
+        assert_eq!(
+            timeout_fixture.media.lock().unwrap().stopped_pausing,
+            vec![timeout_capture]
+        );
+        push_finished(&timeout_fixture, timeout_capture, CaptureOutcome::Cancelled);
+        timeout_fixture.controller.tick();
+        assert_eq!(
+            timeout_fixture.media.lock().unwrap().finished,
+            vec![timeout_capture]
+        );
+        assert!(
+            timeout_fixture
+                .transcriber
+                .lock()
+                .unwrap()
+                .requests
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn history_invalid_setup_retry_and_review_do_not_pause_media() {
+        let mut controller_fixture = fixture();
+        controller_fixture.controller.open_history();
+        assert!(controller_fixture.media.lock().unwrap().started.is_empty());
+
+        let mut invalid = fixture_with(
+            Config::default(),
+            Some(ConfigError {
+                path: PathBuf::from("config.kdl"),
+                line: 1,
+                message: "bad".to_string(),
+            }),
+            Some(Key::for_test("secret")),
+            None,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        invalid.controller.start_dictation();
+        assert!(invalid.media.lock().unwrap().started.is_empty());
+
+        let mut fixture = fixture();
+        let (session, capture_id) = start_ready(&mut fixture);
+        fixture.controller.stop_recording();
+        push_stopped(&fixture, capture_id, audio());
+        fixture.controller.tick();
+        push_transcription(
+            &fixture,
+            session,
+            Err(TranscriptionFailure {
+                error: TranscribeError::Transient,
+                audio: audio(),
+            }),
+        );
+        fixture.controller.tick();
+        assert!(fixture.controller.retry_transcription());
+        push_transcription(&fixture, session, Ok("text".to_string()));
+        fixture.controller.tick();
+
+        assert!(matches!(
+            fixture.controller.session_view(),
+            Some(SessionView::Review { .. })
+        ));
+        assert_eq!(fixture.media.lock().unwrap().started, vec![capture_id]);
+        assert_eq!(fixture.media.lock().unwrap().ready, vec![capture_id]);
+        assert_eq!(fixture.media.lock().unwrap().finished, vec![capture_id]);
+    }
+
+    #[test]
+    fn cleanup_hold_expires_at_deadline_without_terminal_or_media_settle() {
+        let mut fixture = fixture();
+        fixture.controller.cleanup_timeout = Duration::from_millis(20);
+        let (_session, _capture_id) = start_ready(&mut fixture);
+        fixture.controller.cancel();
+        assert!(fixture.controller.cleanup_pending());
+
+        std::thread::sleep(Duration::from_millis(30));
+
+        assert!(!fixture.controller.cleanup_pending());
+        assert_eq!(fixture.media.lock().unwrap().finished, Vec::<u64>::new());
+        assert!(fixture.transcriber.lock().unwrap().requests.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires isolated PipeWire daemon with test-source"]
+    fn pipewire_recording_cap_and_startup_timeout_follow_controller_rules() {
+        let mut config = Config::default();
+        config.source = Some("test-source".to_string());
+        let mut fixture = fixture_with(
+            config,
+            None,
+            Some(Key::for_test("secret")),
+            None,
+            Duration::from_millis(700),
+            Duration::from_secs(2),
+        );
+        fixture.controller.ports.capture = Box::new(crate::adapters::PipeWireCapture::new());
+        fixture.controller.start_dictation();
+        let capture_id = fixture
+            .controller
+            .session
+            .as_ref()
+            .unwrap()
+            .capture_id()
+            .unwrap();
+        let start = Instant::now();
+        loop {
+            fixture.controller.tick();
+            if fixture.media.lock().unwrap().ready.contains(&capture_id) {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(3),
+                "capture did not become ready"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let cap_start = Instant::now();
+        loop {
+            fixture.controller.tick();
+            if !fixture.transcriber.lock().unwrap().requests.is_empty() {
+                break;
+            }
+            assert!(
+                cap_start.elapsed() < Duration::from_secs(3),
+                "record cap did not stop and submit capture"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(matches!(
+            fixture.controller.session_view(),
+            Some(SessionView::Processing)
+        ));
+        assert!(
+            fixture
+                .media
+                .lock()
+                .unwrap()
+                .stopped_pausing
+                .contains(&capture_id)
+        );
+        assert!(fixture.media.lock().unwrap().finished.contains(&capture_id));
+
+        let mut timeout_fixture = fixture_with(
+            {
+                let mut config = Config::default();
+                config.source = Some("test-source".to_string());
+                config
+            },
+            None,
+            Some(Key::for_test("secret")),
+            None,
+            Duration::from_secs(5),
+            Duration::from_millis(20),
+        );
+        timeout_fixture.controller.ports.capture =
+            Box::new(crate::adapters::PipeWireCapture::new());
+        timeout_fixture.controller.start_dictation();
+        let timeout_capture = timeout_fixture
+            .controller
+            .session
+            .as_ref()
+            .unwrap()
+            .capture_id()
+            .unwrap();
+        let timeout_start = Instant::now();
+        loop {
+            timeout_fixture.controller.tick();
+            if matches!(
+                timeout_fixture.controller.session_view(),
+                Some(SessionView::MicUnavailable)
+            ) && timeout_fixture
+                .media
+                .lock()
+                .unwrap()
+                .finished
+                .contains(&timeout_capture)
+            {
+                break;
+            }
+            assert!(
+                timeout_start.elapsed() < Duration::from_secs(3),
+                "startup timeout did not cancel and settle capture"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            timeout_fixture
+                .transcriber
+                .lock()
+                .unwrap()
+                .requests
+                .is_empty()
+        );
     }
 }

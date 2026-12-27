@@ -1,0 +1,26 @@
+## Context
+
+See [proposal.md](proposal.md) for motivation and the [delta spec](specs/dictation-media-pause/spec.md) for behavior. The controller owns the dictation lifecycle. `Capture::start` currently confirms worker creation, not a live PipeWire stream. Stop requests asynchronous teardown; successful delivery of the audio follows stream disconnect. Cancel drops the dictation session immediately, and some capture errors are currently reported before teardown. The UI renders both stopping and processing as a processing capsule; actual transcription begins only after capture completes.
+
+## Goals / Non-Goals
+
+**Goals:** Align media control with capture readiness and teardown; keep player identity and pending cleanup independent of the lifetime of a panel; keep media I/O off the synchronous dictation path.
+
+**Non-Goals:** Pausing arbitrary PipeWire output, controlling calls or applications without MPRIS, maintaining silence against later user actions, adding a settings UI or daemon, or recovering playback after forced process termination.
+
+## Decisions
+
+1. **Put lifecycle policy in the controller and MPRIS in an adapter.** Add a media port keyed by capture ID and wire it at the composition root. The controller opens the pause interval on PipeWire's first streaming notification for the current recording, not on worker creation, window show, or focus. Stop and cancel stop dispatch of new pause requests immediately; restoration starts at the matching terminal event after capture teardown. A failed startup never opens a pause interval. If a capture ends before readiness is handled, do not issue a pause for it. The capture adapter reports one terminal outcome per worker, including cancel and error, independently of whether the controller still owns the session. At the capture limit, follow the successful stop path, including when the PCM buffer reaches the limit first. Release media before dispatching transcription, but never await a media reply to dispatch it. The processing capsule and existing controls need no change.
+2. **Use asynchronous GIO D-Bus on the session bus.** GTK already brings GIO; its async operations allow finite deadlines and signals without a shell, an extra process, or blocking GLib. Enumerate currently registered `org.mpris.MediaPlayer2.*` names once at capture start; exclude the `playerctld` proxy. Resolve the concrete unique owner, deduplicate aliases to the same endpoint, and avoid service activation. Read `PlaybackStatus` and support for both pause and resume, then send `Pause` only to a still-eligible `Playing` endpoint. Use separate `Pause` and `Play` calls. A media-key toggle or a command aimed at whatever player is currently active cannot safely undo a specific pause.
+3. **Record confirmed pauses; do not guess which player to resume.** Track the unique owner on the current bus connection and the observed playback state. Treat a successful `Pause` together with an observed transition to `Paused` as evidence for restoration, not the method reply alone. Observe status and advertised name ownership from before dispatch through restoration; discard the record if the instance disappears or playback leaves `Paused` after confirmation. Skip restoration if the known media item has changed. Before `Play`, recheck ownership and that the instance is still paused and can play; send only to the original unique owner. Keep this state in memory; do not retain titles or log playback metadata.
+4. **Keep cleanup alive beyond the panel and serialize commands for each endpoint.** Closing the last window must not drop capture completion or media callbacks. Keep a bounded GTK application hold while capture termination or media cleanup is pending, and release it when settled or its deadline expires. Do not cancel a dispatched `Pause` as if cancellation could undo it. If confirmation arrives during cleanup, apply the same restore checks. If a newer capture starts before restoration is sent, carry the eligible pause forward instead of briefly resuming; recheck the generation immediately before sending `Play`. If `Play` was already dispatched, settle it before issuing a fresh pause to that endpoint. Never use a late reply from an older generation to restore playback during a newer capture. Other players and the dictation workflow proceed independently.
+
+## Risks / Trade-offs
+
+- **[Media may leak into the first samples]** → Start capture without waiting on D-Bus. A slow player is not allowed to delay or prevent dictation.
+- **[MPRIS is not an atomic ownership protocol]** → Status observations and unique-owner addressing narrow races, but cannot distinguish an external no-op pause or retract a command already sent. Do not retry ambiguous commands or target a replacement. A timed-out or disconnected endpoint, or forced Dictator termination, can leave a player paused; do not claim restoration without evidence.
+- **[Late completion after the last window closes]** → Keep the bounded application hold and verify the close path and rapid restart with delayed replies on a private D-Bus session.
+
+## Migration Plan
+
+No migration, config change, or user service is needed. Deployment and rollback use the normal Dictator package update or downgrade.

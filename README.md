@@ -110,6 +110,8 @@ package's `dictator` binary on `PATH`.
 
 - `dictator --version` prints the version; `dictator --help` lists commands.
 - Invoke the dictation binding with the destination window focused.
+- Compatible MPRIS players that are already playing are paused while recording;
+  paused or stopped players are left alone. Playback resumes when capture ends.
 - Press `l` or `Enter`, click **Stop**, or let the five-minute cap stop capture.
 - Review the transcript. Click it or press `e` to edit. `Esc` leaves editing;
   `q` closes the session.
